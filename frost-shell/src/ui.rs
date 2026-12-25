@@ -2,10 +2,10 @@ use crate::autostart;
 use crate::detector::{capture_system_snapshot, resolve_scene};
 use crate::icon::create_app_icon;
 use crate::taskbar::{
-    apply_composition, enumerate_taskbars, flyout_theme_tint_rgb, force_reapply_composition,
-    get_windows_build, is_system_light_theme, is_windows_11, reset_input_switcher_gate,
-    restore_all_taskbars, trigger_active_host_tap_injection, trigger_input_switcher_fast_scan,
-    trigger_win11_tap_injection, write_flyout_state_file,
+    apply_composition, attached_flyout_host_count, enumerate_taskbars, flyout_theme_tint_rgb,
+    force_reapply_composition, get_windows_build, is_system_light_theme, is_windows_11,
+    reset_input_switcher_gate, restore_all_taskbars, trigger_active_host_tap_injection,
+    trigger_input_switcher_fast_scan, trigger_win11_tap_injection, write_flyout_state_file,
 };
 use frost_shared::{
     to_wide_null, AppConfig, Appearance, SceneKind, SharedStateChannel, TaskbarStyle,
@@ -223,29 +223,33 @@ unsafe extern "system" fn win_event_callback(
         } else if event == EVENT_SYSTEM_FOREGROUND {
             let mut buf = [0u16; 64];
             let len = GetClassNameW(hwnd, &mut buf) as usize;
-            if len > 0 {
-                let cls = String::from_utf16_lossy(&buf[..len]);
-                if cls == "Shell_InputSwitchTopLevelWindow" {
+            let cls = if len > 0 {
+                String::from_utf16_lossy(&buf[..len])
+            } else {
+                String::new()
+            };
+            if cls == "Shell_InputSwitchTopLevelWindow" {
+                let _ = PostMessageW(
+                    HWND(raw as *mut _),
+                    WM_SCAN_ENDPOINTS,
+                    WPARAM(hwnd.0 as usize),
+                    LPARAM(0),
+                );
+            } else {
+                // 不再限制固定窗口类名，任意前台切换都把 PID 交给 WM_ATTACH_ACTIVE_HOST 按进程名精准筛选，
+                // 兼容 Win11 21H2 / 22H2 / 23H2 / 24H2 / 26H2 所有面板窗口类。
+                let mut pid = 0u32;
+                windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                    hwnd,
+                    Some(&mut pid),
+                );
+                if pid != 0 {
                     let _ = PostMessageW(
                         HWND(raw as *mut _),
-                        WM_SCAN_ENDPOINTS,
-                        WPARAM(hwnd.0 as usize),
+                        WM_ATTACH_ACTIVE_HOST,
+                        WPARAM(pid as usize),
                         LPARAM(0),
                     );
-                } else if cls == "Windows.UI.Core.CoreWindow" {
-                    let mut pid = 0u32;
-                    windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
-                        hwnd,
-                        Some(&mut pid),
-                    );
-                    if pid != 0 {
-                        let _ = PostMessageW(
-                            HWND(raw as *mut _),
-                            WM_ATTACH_ACTIVE_HOST,
-                            WPARAM(pid as usize),
-                            LPARAM(0),
-                        );
-                    }
                 }
             }
         }
@@ -801,16 +805,21 @@ impl AppRuntime {
         };
         let tap_str = if self.is_win11 {
             let s = self.channel.state();
+            let hosts = attached_flyout_host_count();
             if s.tap_connected.load(Ordering::Acquire) != 0 {
                 let bg = s.tap_bg_count.load(Ordering::Acquire);
                 let ic = s.tap_icon_count.load(Ordering::Acquire);
-                let fl = s.tap_flyout_count.load(Ordering::Acquire);
-                format!("TAP: 已挂载 (背景:{bg} 图标:{ic} 面板:{fl})")
+                format!("TAP: 已挂载 (背景:{bg} 图标:{ic} 宿主:{hosts})")
             } else {
-                "TAP: 等待挂载...".to_string()
+                let hr = s.tap_last_hr.load(Ordering::Acquire);
+                if hr != 0 {
+                    format!("TAP: 未连接 (0x{hr:08X})")
+                } else {
+                    "TAP: 等待挂载...".to_string()
+                }
             }
         } else {
-            "引擎: Win10 WCA 原生".to_string()
+            "引擎: Win10 WCA (仅任务栏)".to_string()
         };
         let scene_label = if self.active_preview_scene().is_some() {
             format!("实时预览: {}", self.last_primary_scene.display_name())
@@ -1839,14 +1848,19 @@ unsafe extern "system" fn host_wnd_proc(
             let pid = wparam.0 as u32;
             with_app(|app| {
                 if app.is_win11 && pid != 0 {
-                    // 仅对当前活跃前台的 UWP 宿主按需挂载，绝不触碰 PLM 挂起态的 ShellExperienceHost
+                    // 仅对当前活跃前台的 UWP 宿主按需挂载，绝不触碰 PLM 挂起态进程；
+                    // 兼容 Win11 22H2/23H2（控制中心与通知中心同在 ShellExperienceHost.exe）及 24H2/26H2。
                     if let Some(exe) = process_exe_name_by_pid(pid) {
                         let should_attach = match exe.as_str() {
-                            "shellexperiencehost.exe" => app.config.flyout_notifications_enabled,
+                            "shellexperiencehost.exe" => {
+                                app.config.flyout_notifications_enabled
+                                    || app.config.flyout_control_center_enabled
+                            }
                             "shellhost.exe" => app.config.flyout_control_center_enabled,
                             "startmenuexperiencehost.exe" | "searchhost.exe" => {
                                 app.config.flyout_start_menu_enabled
                             }
+                            "textinputhost.exe" => app.config.flyout_input_switcher_enabled,
                             _ => false,
                         };
                         if should_attach {

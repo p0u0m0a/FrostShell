@@ -1221,10 +1221,9 @@ unsafe fn attach_flyout_target(
         }
     }
 
-    // 针对动态创建的 InputSwitcher（键盘布局）面板：
-    // XAML 在 OnVisualTreeChange 之后才会完成模板/ThemeResource/VisualState 初始化并把 Grid.Background 写回 AcrylicBrush，
-    // 因此额外在 UI 线程低优先级与 80ms 后各巩固应用一次，确保彻底覆盖原生发白背景。
-    if newly_added && flag_bit == FLYOUT_FLAG_INPUT_SWITCHER {
+    // 新节点首次挂载后在 UI 线程低优先级再巩固应用一次，防止 Win11 各版本在模板/主题加载后覆写 Background；
+    // 键盘布局面板（动态新建线程/弹窗）额外在 80ms 后巩固一次。
+    if newly_added {
         let inner_low = inner_arc.clone();
         let tgt_low = tracked.clone();
         let disp_low = tracked.dispatcher.clone();
@@ -1243,26 +1242,28 @@ unsafe fn attach_flyout_target(
         });
         let _ = disp_low.RunAsync(CoreDispatcherPriority::Low, &handler_low);
 
-        let inner_delay = inner_arc.clone();
-        let tgt_delay = tracked.clone();
-        let disp_delay = tracked.dispatcher.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            let handler = DispatchedHandler::new(move || {
-                let d = {
-                    let Ok(g) = inner_delay.lock() else {
-                        return Ok(());
+        if flag_bit == FLYOUT_FLAG_INPUT_SWITCHER {
+            let inner_delay = inner_arc.clone();
+            let tgt_delay = tracked.clone();
+            let disp_delay = tracked.dispatcher.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let handler = DispatchedHandler::new(move || {
+                    let d = {
+                        let Ok(g) = inner_delay.lock() else {
+                            return Ok(());
+                        };
+                        if g.stopped.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        TaskbarTapSite::read_desired(&g.channel, &g.state_file)
                     };
-                    if g.stopped.load(Ordering::Acquire) {
-                        return Ok(());
-                    }
-                    TaskbarTapSite::read_desired(&g.channel, &g.state_file)
-                };
-                tgt_delay.apply(d.flyout_mask, d.flyout_tint_opacity, d.flyout_tint_rgb);
-                Ok(())
+                    tgt_delay.apply(d.flyout_mask, d.flyout_tint_opacity, d.flyout_tint_rgb);
+                    Ok(())
+                });
+                let _ = disp_delay.RunAsync(CoreDispatcherPriority::Normal, &handler);
             });
-            let _ = disp_delay.RunAsync(CoreDispatcherPriority::Normal, &handler);
-        });
+        }
     }
 }
 

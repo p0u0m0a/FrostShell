@@ -14,7 +14,7 @@ $repoRoot   = $PSScriptRoot
 $targetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot 'target' }
 $targetRel  = Join-Path $targetBase 'release'
 $releaseDir = Join-Path $repoRoot 'release'
-$zipPath    = Join-Path $releaseDir 'FrostShell-v1.0.0-Win11-x64.zip'
+$zipPath    = Join-Path $releaseDir 'FrostShell-v1.0.1-Win11-x64.zip'
 
 Set-Location $repoRoot
 
@@ -201,12 +201,12 @@ Copy-Item "$targetRel\FrostShell.exe" $exeOut -Force
 
 $readmeOut = Join-Path $releaseDir '使用说明.txt'
 $readmeText = @"
-FrostShell 霜壳 (v1.0.0 便携版)
+FrostShell 霜壳 (v1.0.1 便携版)
 ================================================
 
 【使用方法】
 1. 直接双击 FrostShell.exe 即可运行（已内嵌核心组件、图标与 Win11 高 DPI 清单，无需安装，不永久修改系统设置）。
-2. 首次运行时会在同目录自动释放 frostshell_tap.dll 与 frostshell_state.bin 用于 Win11 任务栏及五大系统面板的真实高斯模糊。
+2. 首次运行时会自动将运行时组件释放到 C:\ProgramData\FrostShell\ 并自动授予系统面板沙箱读取权限，确保从桌面、下载目录甚至压缩包内直接启动也能正常生效。
 3. 最小化到系统托盘后：
    - 左键单击托盘图标：打开设置窗口
    - 右键单击托盘图标：快捷切换样式、单独开关五大面板、退出并还原任务栏

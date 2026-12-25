@@ -275,10 +275,21 @@ impl AppConfig {
     }
 
     pub fn config_path() -> PathBuf {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("frostshell.json")))
-            .unwrap_or_else(|| PathBuf::from("frostshell.json"))
+        // 如果直接从压缩包临时目录运行，将配置保存在 C:\ProgramData\FrostShell\ 防止重启丢失
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
+                if !dir_lower.contains("\\appdata\\local\\temp\\") {
+                    return dir.join("frostshell.json");
+                }
+            }
+        }
+        let pd = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("FrostShell");
+        let _ = std::fs::create_dir_all(&pd);
+        pd.join("frostshell.json")
     }
 
     pub fn load_or_default(path: &Path) -> Self {

@@ -316,14 +316,31 @@ pub fn force_reapply_composition(hwnd: HWND, mut appearance: Appearance, win11_x
 
 const EMBEDDED_TAP_DLL: &[u8] = include_bytes!(env!("FROSTSHELL_TAP_DLL_PATH"));
 
-pub fn tap_dll_path() -> PathBuf {
+static RUNTIME_DIR_ACL_GRANTED: AtomicBool = AtomicBool::new(false);
+
+/// 统一优先使用 C:\ProgramData\FrostShell\ 作为 TAP DLL 与跨沙箱状态文件的运行目录：
+/// 该目录普通用户可写，且授予 AppContainer (*S-1-15-2-1) 与 LPAC (*S-1-15-2-2) 继承读取执行权限，
+/// 彻底避免从 Downloads / 桌面 / 压缩包临时目录启动时被系统沙箱拦截！
+pub fn tap_runtime_dir() -> PathBuf {
+    let pd = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("FrostShell");
+    if std::fs::create_dir_all(&pd).is_ok() {
+        ensure_appcontainer_acl(&pd, &RUNTIME_DIR_ACL_GRANTED, "(OI)(CI)(RX)");
+        return pd;
+    }
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("frostshell_tap.dll")))
-        .unwrap_or_else(|| PathBuf::from("frostshell_tap.dll"))
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 确保同目录下存在与当前版本一致的 frostshell_tap.dll（实现单文件便携自动释放）
+pub fn tap_dll_path() -> PathBuf {
+    tap_runtime_dir().join("frostshell_tap.dll")
+}
+
+/// 确保运行目录中存在与当前版本一致的 frostshell_tap.dll（实现真正单文件便携自动释放）
 pub fn ensure_tap_dll_extracted() -> Option<PathBuf> {
     let dll_path = tap_dll_path();
     let needs_write = match std::fs::metadata(&dll_path) {
@@ -343,10 +360,7 @@ pub fn ensure_tap_dll_extracted() -> Option<PathBuf> {
 }
 
 pub fn flyout_state_file_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join(FLYOUT_STATE_FILENAME)))
-        .unwrap_or_else(|| PathBuf::from(FLYOUT_STATE_FILENAME))
+    tap_runtime_dir().join(FLYOUT_STATE_FILENAME)
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -357,11 +371,15 @@ fn ensure_appcontainer_acl(path: &Path, flag: &AtomicBool, perm: &str) {
     if flag.load(Ordering::Acquire) || !path.exists() {
         return;
     }
-    let grant_arg = format!("*S-1-15-2-1:{perm}");
+    // 同时授予 ALL APPLICATION PACKAGES (*S-1-15-2-1) 与 ALL RESTRICTED APPLICATION PACKAGES (*S-1-15-2-2)
+    let grant_ac = format!("*S-1-15-2-1:{perm}");
+    let grant_lpac = format!("*S-1-15-2-2:{perm}");
     let _ = Command::new("icacls")
         .arg(path)
         .arg("/grant")
-        .arg(grant_arg)
+        .arg(grant_ac)
+        .arg("/grant")
+        .arg(grant_lpac)
         .creation_flags(CREATE_NO_WINDOW)
         .status();
     flag.store(true, Ordering::Release);
@@ -446,7 +464,15 @@ fn attached_flyout_pids() -> &'static Mutex<HashSet<u32>> {
     ATTACHED_FLYOUT_PIDS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+pub fn attached_flyout_host_count() -> usize {
+    attached_flyout_pids()
+        .lock()
+        .map(|s| s.len())
+        .unwrap_or(0)
+}
+
 const HR_ERROR_NOT_FOUND: i32 = 0x8007_0490u32 as i32;
+const HR_E_FAIL: i32 = 0x8000_4005u32 as i32;
 
 /// 扫描并挂载指定进程内的首个可用 VisualDiagConnection 端点：
 /// 注意：Windows.UI.Xaml 每次成功响应后会立刻在同一线程递增创建 idx+1，因此必须在首次 hr.is_ok() 后立刻返回，
@@ -488,11 +514,16 @@ fn inject_tap_first_available(
             }
             return Some(idx);
         }
-        // 如果 SetSite 因为同线程去重主动返回 E_FAIL，标记此端点已检查，继续找其他 XAML 线程
-        if hr.0 != HR_ERROR_NOT_FOUND {
+        // 仅当 SetSite 因为同线程 CoreDispatcher 去重主动返回 E_FAIL 时才缓存该端点；
+        // 绝不把 PLM 挂起/RPC 暂不可用/权限临时错误加入黑名单，确保面板唤醒后仍可从 ep=1 正常挂载！
+        if hr.0 == HR_E_FAIL {
             if let Ok(mut s) = injected_endpoints().lock() {
                 s.insert((pid, idx));
             }
+        }
+        // 如果不是 NOT_FOUND 且不是 E_FAIL（例如宿主正处于 PLM 挂起态），直接中止本轮探测，等待其前台唤醒
+        if hr.0 != HR_ERROR_NOT_FOUND && hr.0 != HR_E_FAIL {
+            break;
         }
     }
     None
@@ -621,15 +652,25 @@ pub fn trigger_active_host_tap_injection(channel: Arc<SharedStateChannel>, pid: 
     }
 
     std::thread::spawn(move || {
-        // 二次确认该 PID 仍为当前前台窗口所属进程，确保其已完全脱离 PLM 挂起态
-        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-        let mut fg_pid = 0u32;
-        if !fg.0.is_null() {
-            unsafe {
-                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        // 确认该 PID 处于前台活跃态（允许 60ms 焦点切换缓冲），确保其已脱离 PLM 挂起态
+        let mut active = false;
+        for attempt in 0..2 {
+            let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            let mut fg_pid = 0u32;
+            if !fg.0.is_null() {
+                unsafe {
+                    GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                }
+            }
+            if fg_pid == pid {
+                active = true;
+                break;
+            }
+            if attempt == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(60));
             }
         }
-        if fg_pid != pid {
+        if !active {
             return;
         }
 
