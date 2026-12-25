@@ -1,0 +1,2025 @@
+use crate::autostart;
+use crate::detector::{capture_system_snapshot, resolve_scene};
+use crate::icon::create_app_icon;
+use crate::taskbar::{
+    apply_composition, enumerate_taskbars, flyout_theme_tint_rgb, force_reapply_composition,
+    get_windows_build, is_system_light_theme, is_windows_11, reset_input_switcher_gate,
+    restore_all_taskbars, trigger_active_host_tap_injection, trigger_input_switcher_fast_scan,
+    trigger_win11_tap_injection, write_flyout_state_file,
+};
+use frost_shared::{
+    to_wide_null, AppConfig, Appearance, SceneKind, SharedStateChannel, TaskbarStyle,
+    XAML_BG_HIDE, XAML_BG_RESTORE, XAML_BG_SOLID,
+};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Arc;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, CreateSolidBrush, DeleteObject, InvalidateRect, HBRUSH, HDC, HFONT,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
+    FW_NORMAL, FW_SEMIBOLD, OUT_DEFAULT_PRECIS,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
+use windows::Win32::UI::Controls::{
+    InitCommonControlsEx, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    TBS_AUTOTICKS, TBS_HORZ,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetSystemMetrics, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
+    BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+    CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, HICON, HMENU, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ENDSESSION, WM_HSCROLL, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+};
+
+const TBM_GETPOS: u32 = 0x0400;
+const TBM_SETPOS: u32 = 0x0405;
+const TBM_SETRANGE: u32 = 0x0406;
+const SS_LEFT_BITS: u32 = 0x0000;
+const SS_SUNKEN_BITS: u32 = 0x1000;
+
+const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_REFRESH_NOW: u32 = WM_APP + 2;
+const WM_SCAN_ENDPOINTS: u32 = WM_APP + 3;
+const WM_ATTACH_ACTIVE_HOST: u32 = WM_APP + 4;
+
+const TIMER_POLL: usize = 1;
+const TIMER_TAP_RETRY: usize = 2;
+const TIMER_STATUS_UI: usize = 3;
+
+const TRAY_ID: u32 = 1001;
+
+// 托盘菜单命令 ID
+const IDM_OPEN_SETTINGS: usize = 2001;
+const IDM_STYLE_CLEAR: usize = 2010;
+const IDM_STYLE_ACRYLIC: usize = 2011;
+const IDM_STYLE_BLUR: usize = 2012;
+const IDM_STYLE_OPAQUE: usize = 2013;
+const IDM_STYLE_NORMAL: usize = 2014;
+const IDM_TOGGLE_DYNAMIC: usize = 2030;
+const IDM_TOGGLE_BOUNCE: usize = 2032;
+const IDM_TOGGLE_FLY_OVERFLOW: usize = 2033;
+const IDM_TOGGLE_FLY_START: usize = 2034;
+const IDM_TOGGLE_FLY_CONTROL: usize = 2035;
+const IDM_TOGGLE_FLY_NOTIF: usize = 2036;
+const IDM_TOGGLE_FLY_INPUT: usize = 2037;
+const IDM_TOGGLE_AUTOSTART: usize = 2031;
+const IDM_REINJECT_TAP: usize = 2040;
+const IDM_EXIT: usize = 2099;
+
+// 设置窗口控件 ID
+const IDC_STATUS_LABEL: i32 = 3001;
+const IDC_SCENE_COMBO: i32 = 3010;
+const IDC_SCENE_ENABLE: i32 = 3011;
+const IDC_STYLE_COMBO: i32 = 3012;
+const IDC_COLOR_BTN: i32 = 3013;
+const IDC_COLOR_PREVIEW: i32 = 3014;
+const IDC_COLOR_HEX: i32 = 3015;
+const IDC_ALPHA_SLIDER: i32 = 3016;
+const IDC_ALPHA_VAL: i32 = 3017;
+const IDC_SHOW_LINE: i32 = 3018;
+
+const IDC_DYNAMIC_ENABLE: i32 = 3040;
+const IDC_AUTOSTART_ENABLE: i32 = 3041;
+const IDC_BOUNCE_ENABLE: i32 = 3042;
+const IDC_BOUNCE_SLIDER: i32 = 3043;
+const IDC_BOUNCE_VAL: i32 = 3044;
+const IDC_FLYOUT_OVERFLOW: i32 = 3045;
+const IDC_FLYOUT_START: i32 = 3046;
+const IDC_FLYOUT_CONTROL: i32 = 3047;
+const IDC_FLYOUT_NOTIF: i32 = 3048;
+const IDC_FLYOUT_INPUT: i32 = 3049;
+const IDC_FLYOUT_SLIDER: i32 = 3060;
+const IDC_FLYOUT_VAL: i32 = 3061;
+
+const IDC_BTN_SAVE: i32 = 3050;
+const IDC_BTN_RESET: i32 = 3051;
+const IDC_BTN_RECONNECT_TAP: i32 = 3052;
+const IDC_BTN_HIDE: i32 = 3053;
+
+const BST_CHECKED: usize = 1;
+const BST_UNCHECKED: usize = 0;
+
+static EVENT_DIRTY: AtomicBool = AtomicBool::new(false);
+static HOST_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static SWATCH_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static SWATCH_BRUSH_RAW: AtomicIsize = AtomicIsize::new(0);
+
+struct SettingsControls {
+    hwnd: HWND,
+    font_normal: HFONT,
+    font_bold: HFONT,
+    swatch_brush: HBRUSH,
+    selected_scene: SceneKind,
+    custom_colors: [COLORREF; 16],
+
+    status_label: HWND,
+    scene_combo: HWND,
+    scene_enable: HWND,
+    style_combo: HWND,
+    color_btn: HWND,
+    color_preview: HWND,
+    color_hex: HWND,
+    alpha_slider: HWND,
+    alpha_val: HWND,
+    show_line: HWND,
+
+    dynamic_enable: HWND,
+    autostart_enable: HWND,
+    bounce_enable: HWND,
+    bounce_slider: HWND,
+    bounce_val: HWND,
+    flyout_overflow: HWND,
+    flyout_start: HWND,
+    flyout_control: HWND,
+    flyout_notif: HWND,
+    flyout_input: HWND,
+    flyout_slider: HWND,
+    flyout_val: HWND,
+    syncing_ui: bool,
+}
+
+pub struct AppRuntime {
+    host_hwnd: HWND,
+    icon: Option<HICON>,
+    config: AppConfig,
+    config_path: PathBuf,
+    channel: Arc<SharedStateChannel>,
+    wm_taskbar_created: u32,
+    wm_show_settings: u32,
+    win_build: u32,
+    is_win11: bool,
+    last_primary_scene: SceneKind,
+    last_start_or_search_open: bool,
+    hooks: Vec<HWINEVENTHOOK>,
+    settings: Option<SettingsControls>,
+    restored: bool,
+}
+
+thread_local! {
+    static APP_STATE: RefCell<Option<Box<AppRuntime>>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut AppRuntime) -> R) -> Option<R> {
+    APP_STATE.with(|cell| {
+        let mut opt = cell.try_borrow_mut().ok()?;
+        opt.as_deref_mut().map(f)
+    })
+}
+
+unsafe extern "system" fn win_event_callback(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let raw = HOST_HWND_RAW.load(Ordering::Acquire);
+    if !hwnd.0.is_null() && raw != 0 {
+        if (event == EVENT_OBJECT_CREATE || event == EVENT_OBJECT_SHOW) && id_object == 0 {
+            let mut buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut buf) as usize;
+            if len > 0 {
+                let cls = String::from_utf16_lossy(&buf[..len]);
+                if cls == "Shell_InputSwitchTopLevelWindow" {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut _),
+                        WM_SCAN_ENDPOINTS,
+                        WPARAM(hwnd.0 as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        } else if (event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY) && id_object == 0 {
+            let mut buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut buf) as usize;
+            if len > 0 {
+                let cls = String::from_utf16_lossy(&buf[..len]);
+                if cls == "Shell_InputSwitchTopLevelWindow" {
+                    reset_input_switcher_gate();
+                }
+            }
+        } else if event == EVENT_SYSTEM_FOREGROUND {
+            let mut buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut buf) as usize;
+            if len > 0 {
+                let cls = String::from_utf16_lossy(&buf[..len]);
+                if cls == "Shell_InputSwitchTopLevelWindow" {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut _),
+                        WM_SCAN_ENDPOINTS,
+                        WPARAM(hwnd.0 as usize),
+                        LPARAM(0),
+                    );
+                } else if cls == "Windows.UI.Core.CoreWindow" {
+                    let mut pid = 0u32;
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                        hwnd,
+                        Some(&mut pid),
+                    );
+                    if pid != 0 {
+                        let _ = PostMessageW(
+                            HWND(raw as *mut _),
+                            WM_ATTACH_ACTIVE_HOST,
+                            WPARAM(pid as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if !EVENT_DIRTY.swap(true, Ordering::AcqRel) {
+        if raw != 0 {
+            let _ = PostMessageW(HWND(raw as *mut _), WM_REFRESH_NOW, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn show_existing_instance_message() -> u32 {
+    let name = to_wide_null("FrostShellShowSettings");
+    unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+}
+
+pub fn run_app(channel: Arc<SharedStateChannel>, open_settings_on_start: bool) {
+    unsafe {
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
+    }
+
+    let config_path = AppConfig::config_path();
+    let config = if config_path.exists() {
+        AppConfig::load_or_default(&config_path)
+    } else {
+        default_theme_aware_config()
+    };
+    let win_build = get_windows_build();
+    let is_win11 = is_windows_11();
+
+    let hinstance: HINSTANCE =
+        unsafe { GetModuleHandleW(PCWSTR::null()).unwrap_or_default().into() };
+    let icon = create_app_icon();
+
+    let host_class = to_wide_null("FrostShellHost");
+    let settings_class = to_wide_null("FrostShellSettings");
+
+    unsafe {
+        let wc_host = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(host_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(host_class.as_ptr()),
+            hIcon: icon.unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc_host);
+
+        let wc_settings = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(settings_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(settings_class.as_ptr()),
+            hIcon: icon.unwrap_or_default(),
+            hbrBackground: HBRUSH((windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as *mut _),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc_settings);
+    }
+
+    let host_title = to_wide_null("FrostShell Host");
+    let host_hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(host_class.as_ptr()),
+            PCWSTR(host_title.as_ptr()),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .expect("Failed to create host window")
+    };
+    HOST_HWND_RAW.store(host_hwnd.0 as isize, Ordering::Release);
+
+    let wm_taskbar_created = unsafe {
+        let msg = to_wide_null("TaskbarCreated");
+        RegisterWindowMessageW(PCWSTR(msg.as_ptr()))
+    };
+    let wm_show_settings = show_existing_instance_message();
+
+    let mut hooks = Vec::new();
+    let hook_events = [
+        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+        (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+        (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+    ];
+    for (ev_min, ev_max) in hook_events {
+        let h = unsafe {
+            SetWinEventHook(
+                ev_min,
+                ev_max,
+                None,
+                Some(win_event_callback),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !h.is_invalid() {
+            hooks.push(h);
+        }
+    }
+
+    let runtime = Box::new(AppRuntime {
+        host_hwnd,
+        icon,
+        config,
+        config_path,
+        channel: channel.clone(),
+        wm_taskbar_created,
+        wm_show_settings,
+        win_build,
+        is_win11,
+        last_primary_scene: SceneKind::Desktop,
+        last_start_or_search_open: false,
+        hooks,
+        settings: None,
+        restored: false,
+    });
+
+    APP_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(runtime);
+    });
+
+    with_app(|app| {
+        autostart::sync_path_if_enabled();
+        app.add_tray_icon();
+        if app.is_win11 {
+            write_flyout_state_file(
+                app.config.flyout_mask(),
+                app.config.flyout_tint_opacity,
+                false,
+            );
+            trigger_win11_tap_injection(app.channel.clone(), true);
+        }
+        app.apply_taskbar_tick();
+        unsafe {
+            SetTimer(
+                app.host_hwnd,
+                TIMER_POLL,
+                app.config.poll_interval_ms.max(60),
+                None,
+            );
+            if app.is_win11 {
+                SetTimer(app.host_hwnd, TIMER_TAP_RETRY, 2000, None);
+            }
+        }
+        if open_settings_on_start {
+            app.open_settings_window();
+        }
+    });
+
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // 清理退出：先销毁设置窗口再释放全局状态
+    let settings_hwnd = with_app(|app| app.settings.as_ref().map(|s| s.hwnd)).flatten();
+    if let Some(sh) = settings_hwnd {
+        unsafe {
+            let _ = DestroyWindow(sh);
+        }
+    }
+    with_app(|app| {
+        app.cleanup_on_exit();
+    });
+    APP_STATE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+impl AppRuntime {
+    fn add_tray_icon(&self) {
+        let mut tip = [0u16; 128];
+        let tip_text = "FrostShell 霜壳 (Rust 轻量版)\n左键打开设置 / 右键快捷菜单";
+        for (i, ch) in tip_text.encode_utf16().take(127).enumerate() {
+            tip[i] = ch;
+        }
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.host_hwnd,
+            uID: TRAY_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAYICON,
+            hIcon: self.icon.unwrap_or_default(),
+            szTip: tip,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+    }
+
+    fn remove_tray_icon(&self) {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.host_hwnd,
+            uID: TRAY_ID,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+
+    fn cleanup_on_exit(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        unsafe {
+            let _ = KillTimer(self.host_hwnd, TIMER_POLL);
+            let _ = KillTimer(self.host_hwnd, TIMER_TAP_RETRY);
+            for h in self.hooks.drain(..) {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+        self.remove_tray_icon();
+        restore_all_taskbars(&self.channel);
+        if let Some(icon) = self.icon.take() {
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+
+    fn active_preview_scene(&self) -> Option<(SceneKind, Appearance)> {
+        let ui = self.settings.as_ref()?;
+        unsafe {
+            if !IsWindowVisible(ui.hwnd).as_bool() {
+                return None;
+            }
+            let fg = GetForegroundWindow();
+            if fg == ui.hwnd {
+                let (_, app) = self.config.scene_appearance(ui.selected_scene);
+                return Some((ui.selected_scene, app));
+            }
+        }
+        None
+    }
+
+    fn apply_taskbar_tick(&mut self) {
+        let taskbars = enumerate_taskbars();
+        if taskbars.is_empty() {
+            return;
+        }
+
+        let snap = capture_system_snapshot();
+        let win11_tap_ready =
+            self.is_win11 && self.channel.state().tap_connected.load(Ordering::Acquire) != 0;
+        let preview = self.active_preview_scene();
+
+        let prev_scene = self.last_primary_scene;
+        let start_or_search_open = snap.start_menu_open || snap.search_menu_open;
+        let start_or_search_changed = start_or_search_open != self.last_start_or_search_open;
+        self.last_start_or_search_open = start_or_search_open;
+        let mut primary_appearance: Option<Appearance> = None;
+
+        for tb in &taskbars {
+            let (scene, appearance) = if let Some(p) = preview {
+                p
+            } else {
+                resolve_scene(&self.config, &snap, tb.monitor.0 as isize)
+            };
+            let scene_changed = scene != prev_scene;
+            if tb.is_primary || primary_appearance.is_none() {
+                if tb.is_primary {
+                    self.last_primary_scene = scene;
+                }
+                primary_appearance = Some(appearance);
+            }
+            if scene_changed
+                || start_or_search_open
+                || start_or_search_changed
+                || matches!(scene, SceneKind::StartMenu | SceneKind::SearchMenu)
+            {
+                force_reapply_composition(tb.hwnd, appearance, win11_tap_ready);
+            } else {
+                apply_composition(tb.hwnd, appearance, win11_tap_ready);
+            }
+        }
+
+        if self.is_win11 {
+            let app = primary_appearance.unwrap_or_else(Appearance::normal);
+            let (bg_mode, hide_border) = match app.style {
+                TaskbarStyle::Normal => (XAML_BG_RESTORE, false),
+                TaskbarStyle::Clear | TaskbarStyle::Blur | TaskbarStyle::Acrylic => {
+                    (XAML_BG_HIDE, !app.show_line)
+                }
+                TaskbarStyle::Opaque => (XAML_BG_SOLID, !app.show_line),
+            };
+            self.channel.update_xaml_appearance(
+                bg_mode,
+                app.color,
+                hide_border,
+                self.config.icon_bounce_enabled,
+                self.config.icon_bounce_height,
+                self.config.flyout_mask(),
+                self.config.flyout_tint_opacity,
+                flyout_theme_tint_rgb(),
+            );
+        }
+    }
+
+    fn save_config(&self) {
+        let _ = self.config.save(&self.config_path);
+    }
+
+    fn build_tray_menu(&self) -> Option<HMENU> {
+        unsafe {
+            let hmenu = CreatePopupMenu().ok()?;
+
+            let append = |id: usize, text: &str, checked: bool| {
+                let w = to_wide_null(text);
+                let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(hmenu, flags, id, PCWSTR(w.as_ptr()));
+            };
+            let sep = || {
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            };
+
+            append(IDM_OPEN_SETTINGS, "打开设置窗口...", false);
+            sep();
+
+            let style = self.config.desktop.style;
+            append(
+                IDM_STYLE_CLEAR,
+                "桌面样式：完全透明",
+                style == TaskbarStyle::Clear,
+            );
+            append(
+                IDM_STYLE_ACRYLIC,
+                "桌面样式：亚克力磨砂",
+                style == TaskbarStyle::Acrylic,
+            );
+            append(
+                IDM_STYLE_BLUR,
+                "桌面样式：毛玻璃模糊",
+                style == TaskbarStyle::Blur,
+            );
+            append(
+                IDM_STYLE_OPAQUE,
+                "桌面样式：纯色填充",
+                style == TaskbarStyle::Opaque,
+            );
+            append(
+                IDM_STYLE_NORMAL,
+                "桌面样式：系统原色",
+                style == TaskbarStyle::Normal,
+            );
+            sep();
+
+            append(
+                IDM_TOGGLE_DYNAMIC,
+                "启用动态场景切换（最大化/全屏/开始菜单）",
+                self.config.dynamic_rules_enabled,
+            );
+            if self.is_win11 {
+                append(
+                    IDM_TOGGLE_BOUNCE,
+                    "鼠标悬停任务栏图标弹跳动画",
+                    self.config.icon_bounce_enabled,
+                );
+                sep();
+                append(
+                    IDM_TOGGLE_FLY_OVERFLOW,
+                    "模糊化：隐藏图标溢出栏",
+                    self.config.flyout_overflow_enabled,
+                );
+                append(
+                    IDM_TOGGLE_FLY_START,
+                    "模糊化：开始菜单",
+                    self.config.flyout_start_menu_enabled,
+                );
+                append(
+                    IDM_TOGGLE_FLY_CONTROL,
+                    "模糊化：快捷控制中心",
+                    self.config.flyout_control_center_enabled,
+                );
+                append(
+                    IDM_TOGGLE_FLY_NOTIF,
+                    "模糊化：通知中心与日历",
+                    self.config.flyout_notifications_enabled,
+                );
+                append(
+                    IDM_TOGGLE_FLY_INPUT,
+                    "模糊化：键盘布局（输入法切换）",
+                    self.config.flyout_input_switcher_enabled,
+                );
+            }
+            append(IDM_TOGGLE_AUTOSTART, "开机自动启动", autostart::is_enabled());
+            sep();
+
+            if self.is_win11 {
+                append(IDM_REINJECT_TAP, "重新挂载 Win11 XAML TAP", false);
+            }
+            append(IDM_EXIT, "退出并还原任务栏", false);
+
+            Some(hmenu)
+        }
+    }
+
+    fn ensure_sensible_color_for_style(app: &mut Appearance) {
+        let light = is_system_light_theme();
+        let default_rgb: u32 = if light { 0x00F3_F3F3 } else { 0x0018_181C };
+        match app.style {
+            TaskbarStyle::Acrylic => {
+                if app.alpha() == 0 {
+                    app.set_alpha(0x66);
+                }
+                if (app.color & 0x00FF_FFFF) == 0 {
+                    app.color = ((app.alpha() as u32) << 24) | default_rgb;
+                }
+            }
+            TaskbarStyle::Opaque => {
+                if app.alpha() == 0 {
+                    app.set_alpha(0xDC);
+                }
+                if (app.color & 0x00FF_FFFF) == 0 {
+                    app.color = ((app.alpha() as u32) << 24) | default_rgb;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_tray_command(&mut self, cmd: usize) {
+        match cmd {
+            IDM_OPEN_SETTINGS => self.open_settings_window(),
+            IDM_STYLE_CLEAR => {
+                self.config.desktop.style = TaskbarStyle::Clear;
+                self.save_config();
+                self.apply_taskbar_tick();
+                self.refresh_settings_ui();
+            }
+            IDM_STYLE_ACRYLIC => {
+                self.config.desktop.style = TaskbarStyle::Acrylic;
+                Self::ensure_sensible_color_for_style(&mut self.config.desktop);
+                self.save_config();
+                self.apply_taskbar_tick();
+                self.refresh_settings_ui();
+            }
+            IDM_STYLE_BLUR => {
+                self.config.desktop.style = TaskbarStyle::Blur;
+                Self::ensure_sensible_color_for_style(&mut self.config.desktop);
+                self.save_config();
+                self.apply_taskbar_tick();
+                self.refresh_settings_ui();
+            }
+            IDM_STYLE_OPAQUE => {
+                self.config.desktop.style = TaskbarStyle::Opaque;
+                Self::ensure_sensible_color_for_style(&mut self.config.desktop);
+                self.save_config();
+                self.apply_taskbar_tick();
+                self.refresh_settings_ui();
+            }
+            IDM_STYLE_NORMAL => {
+                self.config.desktop.style = TaskbarStyle::Normal;
+                self.save_config();
+                self.apply_taskbar_tick();
+                self.refresh_settings_ui();
+            }
+            IDM_TOGGLE_DYNAMIC => {
+                self.config.dynamic_rules_enabled = !self.config.dynamic_rules_enabled;
+                self.save_config();
+                self.apply_taskbar_tick();
+                self.refresh_settings_ui();
+            }
+            IDM_TOGGLE_BOUNCE => {
+                self.config.icon_bounce_enabled = !self.config.icon_bounce_enabled;
+                self.save_config();
+                self.apply_taskbar_tick();
+                self.refresh_settings_ui();
+            }
+            IDM_TOGGLE_FLY_OVERFLOW => {
+                self.config.flyout_overflow_enabled = !self.config.flyout_overflow_enabled;
+                self.sync_flyout_changes();
+            }
+            IDM_TOGGLE_FLY_START => {
+                self.config.flyout_start_menu_enabled = !self.config.flyout_start_menu_enabled;
+                self.sync_flyout_changes();
+            }
+            IDM_TOGGLE_FLY_CONTROL => {
+                self.config.flyout_control_center_enabled =
+                    !self.config.flyout_control_center_enabled;
+                self.sync_flyout_changes();
+            }
+            IDM_TOGGLE_FLY_NOTIF => {
+                self.config.flyout_notifications_enabled =
+                    !self.config.flyout_notifications_enabled;
+                self.sync_flyout_changes();
+            }
+            IDM_TOGGLE_FLY_INPUT => {
+                self.config.flyout_input_switcher_enabled =
+                    !self.config.flyout_input_switcher_enabled;
+                self.sync_flyout_changes();
+            }
+            IDM_TOGGLE_AUTOSTART => {
+                let next = !autostart::is_enabled();
+                autostart::set_enabled(next);
+                self.refresh_settings_ui();
+            }
+            IDM_REINJECT_TAP => {
+                write_flyout_state_file(
+                    self.config.flyout_mask(),
+                    self.config.flyout_tint_opacity,
+                    false,
+                );
+                trigger_win11_tap_injection(self.channel.clone(), true);
+                self.apply_taskbar_tick();
+            }
+            IDM_EXIT => {
+                self.cleanup_on_exit();
+                unsafe { PostQuitMessage(0) };
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_flyout_changes(&mut self) {
+        self.save_config();
+        if self.is_win11 {
+            write_flyout_state_file(
+                self.config.flyout_mask(),
+                self.config.flyout_tint_opacity,
+                false,
+            );
+        }
+        self.apply_taskbar_tick();
+        self.refresh_settings_ui();
+    }
+
+    fn status_summary(&self) -> String {
+        let os_str = if self.is_win11 {
+            format!("Win11 ({})", self.win_build)
+        } else {
+            format!("Win10 ({})", self.win_build)
+        };
+        let tap_str = if self.is_win11 {
+            let s = self.channel.state();
+            if s.tap_connected.load(Ordering::Acquire) != 0 {
+                let bg = s.tap_bg_count.load(Ordering::Acquire);
+                let ic = s.tap_icon_count.load(Ordering::Acquire);
+                let fl = s.tap_flyout_count.load(Ordering::Acquire);
+                format!("TAP: 已挂载 (背景:{bg} 图标:{ic} 面板:{fl})")
+            } else {
+                "TAP: 等待挂载...".to_string()
+            }
+        } else {
+            "引擎: Win10 WCA 原生".to_string()
+        };
+        let scene_label = if self.active_preview_scene().is_some() {
+            format!("实时预览: {}", self.last_primary_scene.display_name())
+        } else {
+            format!("当前: {}", self.last_primary_scene.display_name())
+        };
+        format!("{os_str}  |  {tap_str}  |  {scene_label}")
+    }
+
+    fn open_settings_window(&mut self) {
+        if let Some(ref s) = self.settings {
+            unsafe {
+                let _ = ShowWindow(s.hwnd, SW_SHOW);
+                let _ = ShowWindow(s.hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(s.hwnd);
+            }
+            self.refresh_settings_ui();
+            return;
+        }
+
+        let hinstance: HINSTANCE =
+            unsafe { GetModuleHandleW(PCWSTR::null()).unwrap_or_default().into() };
+        let cls = to_wide_null("FrostShellSettings");
+        let title = to_wide_null("FrostShell 霜壳 — 任务栏与系统面板美化");
+
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                style,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                540,
+                425,
+                None,
+                None,
+                hinstance,
+                None,
+            )
+            .expect("Failed to create settings window")
+        };
+
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        let sc = |v: i32| ((v as f32) * scale).round() as i32;
+
+        let win_w = sc(540);
+        let win_h = sc(604);
+        unsafe {
+            let sw = GetSystemMetrics(SM_CXSCREEN);
+            let sh = GetSystemMetrics(SM_CYSCREEN);
+            let _ = windows::Win32::UI::WindowsAndMessaging::MoveWindow(
+                hwnd,
+                (sw - win_w) / 2,
+                (sh - win_h) / 2,
+                win_w,
+                win_h,
+                false,
+            );
+        }
+
+        let font_name = to_wide_null("Microsoft YaHei UI");
+        let make_font = |pt: i32, weight: i32| unsafe {
+            let height = -((pt as f32 * dpi as f32 / 72.0).round() as i32);
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                PCWSTR(font_name.as_ptr()),
+            )
+        };
+        let font_normal = make_font(9, FW_NORMAL.0 as i32);
+        let font_bold = make_font(9, FW_SEMIBOLD.0 as i32);
+
+        let create_ctrl =
+            |class: &str, text: &str, style_bits: u32, x: i32, y: i32, w: i32, h: i32, id: i32, bold: bool| -> HWND {
+                let c = to_wide_null(class);
+                let t = to_wide_null(text);
+                unsafe {
+                    let child = CreateWindowExW(
+                        Default::default(),
+                        PCWSTR(c.as_ptr()),
+                        PCWSTR(t.as_ptr()),
+                        windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style_bits),
+                        sc(x),
+                        sc(y),
+                        sc(w),
+                        sc(h),
+                        hwnd,
+                        HMENU(id as isize as *mut _),
+                        hinstance,
+                        None,
+                    )
+                    .unwrap_or_default();
+                    let f = if bold { font_bold } else { font_normal };
+                    SendMessageW(child, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(1));
+                    child
+                }
+            };
+
+        let base = WS_CHILD.0 | WS_VISIBLE.0;
+
+        // 顶部状态栏
+        let status_label = create_ctrl(
+            "STATIC",
+            &self.status_summary(),
+            base | SS_LEFT_BITS | SS_SUNKEN_BITS,
+            16,
+            12,
+            492,
+            26,
+            IDC_STATUS_LABEL,
+            false,
+        );
+
+        // 分组 1：场景外观规则
+        let _ = create_ctrl(
+            "BUTTON",
+            " 场景外观规则 ",
+            base | BS_GROUPBOX as u32,
+            16,
+            48,
+            492,
+            218,
+            0,
+            true,
+        );
+
+        let _ = create_ctrl(
+            "STATIC",
+            "编辑场景：",
+            base | SS_LEFT_BITS,
+            32,
+            76,
+            80,
+            22,
+            0,
+            false,
+        );
+        let scene_combo = create_ctrl(
+            "COMBOBOX",
+            "",
+            base | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+            116,
+            72,
+            220,
+            180,
+            IDC_SCENE_COMBO,
+            false,
+        );
+        for scene in SceneKind::ALL {
+            let w = to_wide_null(scene.display_name());
+            unsafe {
+                SendMessageW(
+                    scene_combo,
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(w.as_ptr() as isize),
+                );
+            }
+        }
+
+        let scene_enable = create_ctrl(
+            "BUTTON",
+            "启用此场景规则",
+            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            352,
+            74,
+            140,
+            22,
+            IDC_SCENE_ENABLE,
+            false,
+        );
+
+        let _ = create_ctrl(
+            "STATIC",
+            "透明样式：",
+            base | SS_LEFT_BITS,
+            32,
+            112,
+            80,
+            22,
+            0,
+            false,
+        );
+        let style_combo = create_ctrl(
+            "COMBOBOX",
+            "",
+            base | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+            116,
+            108,
+            220,
+            160,
+            IDC_STYLE_COMBO,
+            false,
+        );
+        for st in TaskbarStyle::ALL {
+            let w = to_wide_null(st.display_name());
+            unsafe {
+                SendMessageW(
+                    style_combo,
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(w.as_ptr() as isize),
+                );
+            }
+        }
+
+        let show_line = create_ctrl(
+            "BUTTON",
+            "显示顶部边框细线",
+            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            352,
+            110,
+            144,
+            22,
+            IDC_SHOW_LINE,
+            false,
+        );
+
+        let _ = create_ctrl(
+            "STATIC",
+            "混合颜色：",
+            base | SS_LEFT_BITS,
+            32,
+            150,
+            80,
+            22,
+            0,
+            false,
+        );
+        let color_preview = create_ctrl(
+            "STATIC",
+            "",
+            base | SS_SUNKEN_BITS,
+            116,
+            147,
+            48,
+            24,
+            IDC_COLOR_PREVIEW,
+            false,
+        );
+        let color_hex = create_ctrl(
+            "STATIC",
+            "#000000",
+            base | SS_LEFT_BITS,
+            174,
+            150,
+            82,
+            22,
+            IDC_COLOR_HEX,
+            false,
+        );
+        let color_btn = create_ctrl(
+            "BUTTON",
+            "选择颜色...",
+            base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            262,
+            145,
+            96,
+            28,
+            IDC_COLOR_BTN,
+            false,
+        );
+
+        let _ = create_ctrl(
+            "STATIC",
+            "不透明度：",
+            base | SS_LEFT_BITS,
+            32,
+            190,
+            80,
+            22,
+            0,
+            false,
+        );
+        let alpha_slider = create_ctrl(
+            "msctls_trackbar32",
+            "",
+            base | WS_TABSTOP.0 | TBS_HORZ | TBS_AUTOTICKS,
+            112,
+            184,
+            270,
+            30,
+            IDC_ALPHA_SLIDER,
+            false,
+        );
+        let alpha_val = create_ctrl(
+            "STATIC",
+            "0 (0%)",
+            base | SS_LEFT_BITS,
+            392,
+            190,
+            100,
+            22,
+            IDC_ALPHA_VAL,
+            false,
+        );
+        let _ = create_ctrl(
+            "STATIC",
+            "提示：完全透明与毛玻璃无需颜色；亚克力与纯色支持任意颜色与不透明度实时预览。",
+            base | SS_LEFT_BITS,
+            32,
+            232,
+            465,
+            22,
+            0,
+            false,
+        );
+
+        // 分组 2：系统面板模糊化（5 处独立开关）
+        let _ = create_ctrl(
+            "BUTTON",
+            " 系统面板模糊化（独立开关） ",
+            base | BS_GROUPBOX as u32,
+            16,
+            276,
+            492,
+            126,
+            0,
+            true,
+        );
+        let flyout_overflow = create_ctrl(
+            "BUTTON",
+            "溢出托盘（隐藏图标）",
+            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            32,
+            302,
+            165,
+            22,
+            IDC_FLYOUT_OVERFLOW,
+            false,
+        );
+        let flyout_start = create_ctrl(
+            "BUTTON",
+            "开始菜单",
+            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            204,
+            302,
+            110,
+            22,
+            IDC_FLYOUT_START,
+            false,
+        );
+        let flyout_control = create_ctrl(
+            "BUTTON",
+            "快捷控制中心",
+            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            336,
+            302,
+            145,
+            22,
+            IDC_FLYOUT_CONTROL,
+            false,
+        );
+        let flyout_notif = create_ctrl(
+            "BUTTON",
+            "通知中心与日历",
+            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            32,
+            332,
+            165,
+            22,
+            IDC_FLYOUT_NOTIF,
+            false,
+        );
+        let flyout_input = create_ctrl(
+            "BUTTON",
+            "键盘布局（输入法切换）",
+            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            204,
+            332,
+            210,
+            22,
+            IDC_FLYOUT_INPUT,
+            false,
+        );
+        let _ = create_ctrl(
+            "STATIC",
+            "面板浓度：",
+            base | SS_LEFT_BITS,
+            32,
+            366,
+            80,
+            22,
+            0,
+            false,
+        );
+        let flyout_slider = create_ctrl(
+            "msctls_trackbar32",
+            "",
+            base | WS_TABSTOP.0 | TBS_HORZ | TBS_AUTOTICKS,
+            112,
+            360,
+            270,
+            28,
+            IDC_FLYOUT_SLIDER,
+            false,
+        );
+        let flyout_val = create_ctrl(
+            "STATIC",
+            "45 (18%)",
+            base | SS_LEFT_BITS,
+            392,
+            366,
+            100,
+            22,
+            IDC_FLYOUT_VAL,
+            false,
+        );
+
+        // 分组 3：常规与交互动效
+        let _ = create_ctrl(
+            "BUTTON",
+            " 常规与交互动效 ",
+            base | BS_GROUPBOX as u32,
+            16,
+            412,
+            492,
+            96,
+            0,
+            true,
+        );
+        let bounce_enable = create_ctrl(
+            "BUTTON",
+            "鼠标悬停图标弹跳动画",
+            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            32,
+            438,
+            195,
+            22,
+            IDC_BOUNCE_ENABLE,
+            false,
+        );
+        let _ = create_ctrl(
+            "STATIC",
+            "弹跳高度：",
+            base | SS_LEFT_BITS,
+            234,
+            440,
+            72,
+            22,
+            0,
+            false,
+        );
+        let bounce_slider = create_ctrl(
+            "msctls_trackbar32",
+            "",
+            base | WS_TABSTOP.0 | TBS_HORZ | TBS_AUTOTICKS,
+            306,
+            434,
+            132,
+            28,
+            IDC_BOUNCE_SLIDER,
+            false,
+        );
+        let bounce_val = create_ctrl(
+            "STATIC",
+            "8 px",
+            base | SS_LEFT_BITS,
+            444,
+            440,
+            52,
+            22,
+            IDC_BOUNCE_VAL,
+            false,
+        );
+
+        let dynamic_enable = create_ctrl(
+            "BUTTON",
+            "启用动态场景自动切换",
+            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            32,
+            474,
+            210,
+            22,
+            IDC_DYNAMIC_ENABLE,
+            false,
+        );
+        let autostart_enable = create_ctrl(
+            "BUTTON",
+            "随 Windows 开机自动启动",
+            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            258,
+            474,
+            220,
+            22,
+            IDC_AUTOSTART_ENABLE,
+            false,
+        );
+
+        // 底部按钮行
+        let _ = create_ctrl(
+            "BUTTON",
+            "保存配置",
+            base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            16,
+            520,
+            108,
+            32,
+            IDC_BTN_SAVE,
+            true,
+        );
+        let _ = create_ctrl(
+            "BUTTON",
+            "恢复默认",
+            base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            136,
+            520,
+            108,
+            32,
+            IDC_BTN_RESET,
+            false,
+        );
+        let _ = create_ctrl(
+            "BUTTON",
+            "重连 XAML TAP",
+            base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            256,
+            520,
+            124,
+            32,
+            IDC_BTN_RECONNECT_TAP,
+            false,
+        );
+        let _ = create_ctrl(
+            "BUTTON",
+            "隐藏到托盘",
+            base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            392,
+            520,
+            116,
+            32,
+            IDC_BTN_HIDE,
+            false,
+        );
+
+        unsafe {
+            SendMessageW(
+                alpha_slider,
+                TBM_SETRANGE,
+                WPARAM(1),
+                LPARAM((255 << 16) as isize),
+            );
+            SendMessageW(
+                bounce_slider,
+                TBM_SETRANGE,
+                WPARAM(1),
+                LPARAM(((16 << 16) | 3) as isize),
+            );
+            SendMessageW(
+                flyout_slider,
+                TBM_SETRANGE,
+                WPARAM(1),
+                LPARAM((220 << 16) as isize),
+            );
+        }
+
+        let init_color = COLORREF(self.config.desktop.to_colorref());
+        let swatch_brush = unsafe { CreateSolidBrush(init_color) };
+        SWATCH_HWND_RAW.store(color_preview.0 as isize, Ordering::Release);
+        SWATCH_BRUSH_RAW.store(swatch_brush.0 as isize, Ordering::Release);
+
+        let ctrls = SettingsControls {
+            hwnd,
+            font_normal,
+            font_bold,
+            swatch_brush,
+            selected_scene: SceneKind::Desktop,
+            custom_colors: [COLORREF(0x0020_2020); 16],
+            status_label,
+            scene_combo,
+            scene_enable,
+            style_combo,
+            color_btn,
+            color_preview,
+            color_hex,
+            alpha_slider,
+            alpha_val,
+            show_line,
+            dynamic_enable,
+            autostart_enable,
+            bounce_enable,
+            bounce_slider,
+            bounce_val,
+            flyout_overflow,
+            flyout_start,
+            flyout_control,
+            flyout_notif,
+            flyout_input,
+            flyout_slider,
+            flyout_val,
+            syncing_ui: false,
+        };
+
+        self.settings = Some(ctrls);
+        self.refresh_settings_ui();
+
+        unsafe {
+            SetTimer(hwnd, TIMER_STATUS_UI, 800, None);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    fn refresh_settings_ui(&mut self) {
+        let status_text = self.status_summary();
+        let auto_on = autostart::is_enabled();
+        let cfg = self.config.clone();
+
+        let Some(ref mut ui) = self.settings else {
+            return;
+        };
+        ui.syncing_ui = true;
+
+        let (enabled, app) = cfg.scene_appearance(ui.selected_scene);
+
+        unsafe {
+            set_text(ui.status_label, &status_text);
+            let scene_idx = SceneKind::ALL
+                .iter()
+                .position(|&s| s == ui.selected_scene)
+                .unwrap_or(0);
+            SendMessageW(ui.scene_combo, CB_SETCURSEL, WPARAM(scene_idx), LPARAM(0));
+
+            SendMessageW(
+                ui.scene_enable,
+                BM_SETCHECK,
+                WPARAM(if enabled { BST_CHECKED } else { BST_UNCHECKED }),
+                LPARAM(0),
+            );
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.scene_enable,
+                ui.selected_scene != SceneKind::Desktop,
+            );
+
+            SendMessageW(
+                ui.style_combo,
+                CB_SETCURSEL,
+                WPARAM(app.style.to_index()),
+                LPARAM(0),
+            );
+            SendMessageW(
+                ui.show_line,
+                BM_SETCHECK,
+                WPARAM(if app.show_line {
+                    BST_CHECKED
+                } else {
+                    BST_UNCHECKED
+                }),
+                LPARAM(0),
+            );
+
+            let new_brush = CreateSolidBrush(COLORREF(app.to_colorref()));
+            SWATCH_BRUSH_RAW.store(new_brush.0 as isize, Ordering::Release);
+            if !ui.swatch_brush.is_invalid() {
+                let _ = DeleteObject(ui.swatch_brush);
+            }
+            ui.swatch_brush = new_brush;
+            let _ = InvalidateRect(ui.color_preview, None, true);
+            set_text(
+                ui.color_hex,
+                &format!("#{:02X}{:02X}{:02X}", app.red(), app.green(), app.blue()),
+            );
+
+            let alpha = app.alpha() as isize;
+            SendMessageW(ui.alpha_slider, TBM_SETPOS, WPARAM(1), LPARAM(alpha));
+            let pct = ((alpha as f32 / 255.0) * 100.0).round() as u32;
+            set_text(ui.alpha_val, &format!("{alpha} ({pct}%)"));
+
+            let uses_color = matches!(app.style, TaskbarStyle::Acrylic | TaskbarStyle::Opaque);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.color_btn,
+                uses_color,
+            );
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.alpha_slider,
+                uses_color,
+            );
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.show_line,
+                app.style != TaskbarStyle::Normal,
+            );
+
+            SendMessageW(
+                ui.bounce_enable,
+                BM_SETCHECK,
+                WPARAM(if cfg.icon_bounce_enabled {
+                    BST_CHECKED
+                } else {
+                    BST_UNCHECKED
+                }),
+                LPARAM(0),
+            );
+            let bh = cfg.icon_bounce_height.clamp(3, 16);
+            SendMessageW(ui.bounce_slider, TBM_SETPOS, WPARAM(1), LPARAM(bh as isize));
+            set_text(ui.bounce_val, &format!("{bh} px"));
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.bounce_slider,
+                cfg.icon_bounce_enabled,
+            );
+
+            let set_chk = |h: HWND, on: bool| {
+                SendMessageW(
+                    h,
+                    BM_SETCHECK,
+                    WPARAM(if on { BST_CHECKED } else { BST_UNCHECKED }),
+                    LPARAM(0),
+                );
+            };
+            set_chk(ui.flyout_overflow, cfg.flyout_overflow_enabled);
+            set_chk(ui.flyout_start, cfg.flyout_start_menu_enabled);
+            set_chk(ui.flyout_control, cfg.flyout_control_center_enabled);
+            set_chk(ui.flyout_notif, cfg.flyout_notifications_enabled);
+            set_chk(ui.flyout_input, cfg.flyout_input_switcher_enabled);
+            let fo = cfg.flyout_tint_opacity.min(220);
+            SendMessageW(ui.flyout_slider, TBM_SETPOS, WPARAM(1), LPARAM(fo as isize));
+            let fpct = ((fo as f32 / 255.0) * 100.0).round() as u32;
+            set_text(ui.flyout_val, &format!("{fo} ({fpct}%)"));
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.flyout_slider,
+                cfg.flyout_mask() != 0,
+            );
+
+            SendMessageW(
+                ui.dynamic_enable,
+                BM_SETCHECK,
+                WPARAM(if cfg.dynamic_rules_enabled {
+                    BST_CHECKED
+                } else {
+                    BST_UNCHECKED
+                }),
+                LPARAM(0),
+            );
+            SendMessageW(
+                ui.autostart_enable,
+                BM_SETCHECK,
+                WPARAM(if auto_on { BST_CHECKED } else { BST_UNCHECKED }),
+                LPARAM(0),
+            );
+        }
+
+        ui.syncing_ui = false;
+    }
+
+    fn pull_controls_to_config(&mut self, style_just_changed: bool) {
+        let Some(ref ui) = self.settings else {
+            return;
+        };
+        if ui.syncing_ui {
+            return;
+        }
+
+        let scene = ui.selected_scene;
+        let (_, mut app) = self.config.scene_appearance(scene);
+
+        unsafe {
+            let scene_en = SendMessageW(ui.scene_enable, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
+                as usize
+                == BST_CHECKED;
+            let style_idx = SendMessageW(ui.style_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+            if style_idx >= 0 {
+                app.style = TaskbarStyle::from_index(style_idx as usize);
+            }
+            app.show_line = SendMessageW(ui.show_line, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
+                as usize
+                == BST_CHECKED;
+
+            let alpha = SendMessageW(ui.alpha_slider, TBM_GETPOS, WPARAM(0), LPARAM(0))
+                .0
+                .clamp(0, 255) as u8;
+            app.set_alpha(alpha);
+
+            if style_just_changed {
+                Self::ensure_sensible_color_for_style(&mut app);
+            }
+
+            let shown_alpha = app.alpha();
+            let pct = ((shown_alpha as f32 / 255.0) * 100.0).round() as u32;
+            set_text(ui.alpha_val, &format!("{shown_alpha} ({pct}%)"));
+
+            self.config.set_scene_appearance(scene, scene_en, app);
+
+            self.config.icon_bounce_enabled =
+                SendMessageW(ui.bounce_enable, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize
+                    == BST_CHECKED;
+            let bh = SendMessageW(ui.bounce_slider, TBM_GETPOS, WPARAM(0), LPARAM(0))
+                .0
+                .clamp(3, 16) as i32;
+            self.config.icon_bounce_height = bh;
+            set_text(ui.bounce_val, &format!("{bh} px"));
+
+            let is_chk = |h: HWND| {
+                SendMessageW(h, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED
+            };
+            self.config.flyout_overflow_enabled = is_chk(ui.flyout_overflow);
+            self.config.flyout_start_menu_enabled = is_chk(ui.flyout_start);
+            self.config.flyout_control_center_enabled = is_chk(ui.flyout_control);
+            self.config.flyout_notifications_enabled = is_chk(ui.flyout_notif);
+            self.config.flyout_input_switcher_enabled = is_chk(ui.flyout_input);
+            let fo = SendMessageW(ui.flyout_slider, TBM_GETPOS, WPARAM(0), LPARAM(0))
+                .0
+                .clamp(0, 220) as u8;
+            self.config.flyout_tint_opacity = fo;
+            let fpct = ((fo as f32 / 255.0) * 100.0).round() as u32;
+            set_text(ui.flyout_val, &format!("{fo} ({fpct}%)"));
+
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.bounce_slider,
+                self.config.icon_bounce_enabled,
+            );
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.flyout_slider,
+                self.config.flyout_mask() != 0,
+            );
+
+            self.config.dynamic_rules_enabled = is_chk(ui.dynamic_enable);
+        }
+
+        self.save_config();
+        if self.is_win11 {
+            write_flyout_state_file(
+                self.config.flyout_mask(),
+                self.config.flyout_tint_opacity,
+                false,
+            );
+        }
+        self.apply_taskbar_tick();
+        if style_just_changed {
+            self.refresh_settings_ui();
+        }
+    }
+
+    fn prepare_color_picker(&self) -> Option<(HWND, SceneKind, u32, [COLORREF; 16])> {
+        let ui = self.settings.as_ref()?;
+        let (_, app) = self.config.scene_appearance(ui.selected_scene);
+        Some((ui.hwnd, ui.selected_scene, app.to_colorref(), ui.custom_colors))
+    }
+
+    fn apply_picked_color(&mut self, scene: SceneKind, colorref: u32, cust: [COLORREF; 16]) {
+        if let Some(ref mut ui) = self.settings {
+            ui.custom_colors = cust;
+        }
+        let (enabled, mut app) = self.config.scene_appearance(scene);
+        app.set_rgb_from_colorref(colorref);
+        if app.alpha() == 0
+            && matches!(
+                app.style,
+                TaskbarStyle::Acrylic | TaskbarStyle::Blur | TaskbarStyle::Opaque
+            )
+        {
+            app.set_alpha(140);
+        }
+        self.config.set_scene_appearance(scene, enabled, app);
+        self.save_config();
+        self.apply_taskbar_tick();
+        self.refresh_settings_ui();
+    }
+}
+
+fn process_exe_name_by_pid(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit('\\').next().map(|n| n.to_ascii_lowercase())
+    }
+}
+
+fn default_theme_aware_config() -> AppConfig {
+    let mut cfg = AppConfig::default();
+    if is_system_light_theme() {
+        let light_acrylic = Appearance {
+            style: TaskbarStyle::Acrylic,
+            color: 0x66_F3_F3_F3,
+            show_line: false,
+        };
+        cfg.maximized.appearance = light_acrylic;
+        cfg.start_menu.appearance = light_acrylic;
+        cfg.search_menu.appearance = light_acrylic;
+    }
+    cfg
+}
+
+unsafe fn set_text(hwnd: HWND, text: &str) {
+    let w = to_wide_null(text);
+    let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
+}
+
+unsafe extern "system" fn host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let custom_handled = with_app(|app| {
+        if msg == app.wm_taskbar_created && app.wm_taskbar_created != 0 {
+            app.add_tray_icon();
+            if app.is_win11 {
+                write_flyout_state_file(
+                    app.config.flyout_mask(),
+                    app.config.flyout_tint_opacity,
+                    false,
+                );
+                trigger_win11_tap_injection(app.channel.clone(), true);
+                SetTimer(app.host_hwnd, TIMER_TAP_RETRY, 2000, None);
+            }
+            app.apply_taskbar_tick();
+            return true;
+        }
+        if msg == app.wm_show_settings && app.wm_show_settings != 0 {
+            app.open_settings_window();
+            return true;
+        }
+        false
+    })
+    .unwrap_or(false);
+
+    if custom_handled {
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_TRAYICON => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            match ev {
+                WM_RBUTTONUP => {
+                    let menu_info =
+                        with_app(|app| app.build_tray_menu().map(|m| (m, app.host_hwnd))).flatten();
+                    if let Some((hmenu, host)) = menu_info {
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = SetForegroundWindow(host);
+                        let _ = TrackPopupMenu(
+                            hmenu,
+                            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                            pt.x,
+                            pt.y,
+                            0,
+                            host,
+                            None,
+                        );
+                        let _ = DestroyMenu(hmenu);
+                    }
+                }
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    with_app(|app| app.open_settings_window());
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = (wparam.0 & 0xFFFF) as usize;
+            with_app(|app| app.handle_tray_command(cmd));
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_POLL => {
+                    EVENT_DIRTY.store(false, Ordering::Release);
+                    with_app(|app| app.apply_taskbar_tick());
+                }
+                TIMER_TAP_RETRY => {
+                    with_app(|app| {
+                        if app.is_win11 {
+                            write_flyout_state_file(
+                                app.config.flyout_mask(),
+                                app.config.flyout_tint_opacity,
+                                false,
+                            );
+                            trigger_win11_tap_injection(app.channel.clone(), false);
+                        }
+                    });
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_REFRESH_NOW => {
+            EVENT_DIRTY.store(false, Ordering::Release);
+            with_app(|app| app.apply_taskbar_tick());
+            LRESULT(0)
+        }
+        WM_SCAN_ENDPOINTS => {
+            let ime_hwnd_raw = wparam.0 as isize;
+            with_app(|app| {
+                if app.is_win11 && app.config.flyout_input_switcher_enabled {
+                    trigger_input_switcher_fast_scan(app.channel.clone(), ime_hwnd_raw);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_ATTACH_ACTIVE_HOST => {
+            let pid = wparam.0 as u32;
+            with_app(|app| {
+                if app.is_win11 && pid != 0 {
+                    // 仅对当前活跃前台的 UWP 宿主按需挂载，绝不触碰 PLM 挂起态的 ShellExperienceHost
+                    if let Some(exe) = process_exe_name_by_pid(pid) {
+                        let should_attach = match exe.as_str() {
+                            "shellexperiencehost.exe" => app.config.flyout_notifications_enabled,
+                            "shellhost.exe" => app.config.flyout_control_center_enabled,
+                            "startmenuexperiencehost.exe" | "searchhost.exe" => {
+                                app.config.flyout_start_menu_enabled
+                            }
+                            _ => false,
+                        };
+                        if should_attach {
+                            trigger_active_host_tap_injection(app.channel.clone(), pid);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_ENDSESSION | WM_CLOSE => {
+            with_app(|app| app.cleanup_on_exit());
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            with_app(|app| app.cleanup_on_exit());
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => {
+            if EVENT_DIRTY.swap(false, Ordering::AcqRel) {
+                let _ = PostMessageW(hwnd, WM_REFRESH_NOW, WPARAM(0), LPARAM(0));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let swatch_hwnd = SWATCH_HWND_RAW.load(Ordering::Acquire);
+            let swatch_brush = SWATCH_BRUSH_RAW.load(Ordering::Acquire);
+            if swatch_hwnd != 0 && swatch_brush != 0 && lparam.0 == swatch_hwnd {
+                let _ = HDC(wparam.0 as *mut _);
+                return LRESULT(swatch_brush);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_HSCROLL => {
+            with_app(|app| app.pull_controls_to_config(false));
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as i32;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+
+            with_app(|app| match id {
+                IDC_SCENE_COMBO if code == CBN_SELCHANGE => {
+                    if let Some(ref mut ui) = app.settings {
+                        let idx = SendMessageW(ui.scene_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                        if idx >= 0 {
+                            ui.selected_scene = SceneKind::from_index(idx as usize);
+                        }
+                    }
+                    app.refresh_settings_ui();
+                }
+                IDC_STYLE_COMBO if code == CBN_SELCHANGE => {
+                    app.pull_controls_to_config(true);
+                }
+                IDC_SCENE_ENABLE
+                | IDC_SHOW_LINE
+                | IDC_DYNAMIC_ENABLE
+                | IDC_BOUNCE_ENABLE
+                | IDC_FLYOUT_OVERFLOW
+                | IDC_FLYOUT_START
+                | IDC_FLYOUT_CONTROL
+                | IDC_FLYOUT_NOTIF
+                | IDC_FLYOUT_INPUT => {
+                    app.pull_controls_to_config(false);
+                }
+                IDC_AUTOSTART_ENABLE => {
+                    if let Some(ref ui) = app.settings {
+                        let checked =
+                            SendMessageW(ui.autostart_enable, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
+                                as usize
+                                == BST_CHECKED;
+                        autostart::set_enabled(checked);
+                    }
+                }
+                IDC_COLOR_BTN => {}
+                IDC_BTN_SAVE => {
+                    app.pull_controls_to_config(false);
+                    app.save_config();
+                    if let Some(ref ui) = app.settings {
+                        set_text(
+                            ui.status_label,
+                            &format!("配置已保存至 {}", app.config_path.display()),
+                        );
+                    }
+                }
+                IDC_BTN_RESET => {
+                    app.config = default_theme_aware_config();
+                    app.save_config();
+                    if app.is_win11 {
+                        write_flyout_state_file(
+                            app.config.flyout_mask(),
+                            app.config.flyout_tint_opacity,
+                            false,
+                        );
+                    }
+                    app.apply_taskbar_tick();
+                    app.refresh_settings_ui();
+                }
+                IDC_BTN_RECONNECT_TAP => {
+                    write_flyout_state_file(
+                        app.config.flyout_mask(),
+                        app.config.flyout_tint_opacity,
+                        false,
+                    );
+                    trigger_win11_tap_injection(app.channel.clone(), true);
+                    app.apply_taskbar_tick();
+                    app.refresh_settings_ui();
+                }
+                IDC_BTN_HIDE => {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                _ => {}
+            });
+
+            if id == IDC_COLOR_BTN {
+                if let Some((owner, scene, rgb, mut cust)) =
+                    with_app(|app| app.prepare_color_picker()).flatten()
+                {
+                    let mut cc = CHOOSECOLORW {
+                        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+                        hwndOwner: owner,
+                        rgbResult: COLORREF(rgb),
+                        lpCustColors: cust.as_mut_ptr(),
+                        Flags: CC_RGBINIT | CC_FULLOPEN,
+                        ..Default::default()
+                    };
+                    if ChooseColorW(&mut cc).as_bool() {
+                        with_app(|app| app.apply_picked_color(scene, cc.rgbResult.0, cust));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_STATUS_UI {
+                with_app(|app| {
+                    let status = app.status_summary();
+                    if let Some(ref ui) = app.settings {
+                        set_text(ui.status_label, &status);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_STATUS_UI);
+            SWATCH_HWND_RAW.store(0, Ordering::Release);
+            SWATCH_BRUSH_RAW.store(0, Ordering::Release);
+            with_app(|app| {
+                if let Some(ui) = app.settings.take() {
+                    let _ = DeleteObject(ui.font_normal);
+                    let _ = DeleteObject(ui.font_bold);
+                    let _ = DeleteObject(ui.swatch_brush);
+                }
+            });
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

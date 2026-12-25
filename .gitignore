@@ -1,0 +1,12 @@
+/target/
+/release/
+/dist/
+.cargo/config.toml
+*.exe
+*.dll
+*.bin
+*.zip
+*.pdb
+frostshell.json
+Thumbs.db
+.DS_Store
