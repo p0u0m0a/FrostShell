@@ -6,10 +6,11 @@ mod xaml_om;
 use blur_brush::XamlBlurBrushHandle;
 
 use frost_shared::{
-    FlyoutStateSnapshot, SharedStateChannel, FLYOUT_FLAG_CONTROL_CENTER,
-    FLYOUT_FLAG_INPUT_SWITCHER, FLYOUT_FLAG_NOTIFICATIONS, FLYOUT_FLAG_OVERFLOW,
-    FLYOUT_FLAG_START_MENU, FLYOUT_STATE_FILENAME, SHM_VERSION, TAP_CLSID, XAML_BG_ACRYLIC,
-    XAML_BG_HIDE, XAML_BG_RESTORE, XAML_BG_SOLID,
+    flyout_flag_to_index, FlyoutPanelSpec, FlyoutStateSnapshot, SharedStateChannel, FLYOUT_COUNT,
+    FLYOUT_FLAG_CONTROL_CENTER, FLYOUT_FLAG_INPUT_SWITCHER, FLYOUT_FLAG_NOTIFICATIONS,
+    FLYOUT_FLAG_OVERFLOW, FLYOUT_FLAG_START_MENU, FLYOUT_STATE_FILENAME, FLYOUT_STYLE_ACRYLIC,
+    FLYOUT_STYLE_BLUR, FLYOUT_STYLE_CLEAR, FLYOUT_STYLE_NORMAL, FLYOUT_STYLE_OPAQUE, SHM_VERSION,
+    TAP_CLSID, XAML_BG_ACRYLIC, XAML_BG_HIDE, XAML_BG_RESTORE, XAML_BG_SOLID,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -129,9 +130,7 @@ struct DesiredVisual {
     bg_mode: u32,
     tint_argb: u32,
     hide_border: bool,
-    flyout_mask: u32,
-    flyout_tint_opacity: u32,
-    flyout_tint_rgb: u32,
+    flyout_panels: [FlyoutPanelSpec; FLYOUT_COUNT],
 }
 
 impl DesiredVisual {
@@ -140,10 +139,12 @@ impl DesiredVisual {
             bg_mode: XAML_BG_RESTORE,
             tint_argb: 0,
             hide_border: false,
-            flyout_mask: 0,
-            flyout_tint_opacity: 45,
-            flyout_tint_rgb: 0x00E6_E6E6,
+            flyout_panels: [FlyoutPanelSpec::disabled(); FLYOUT_COUNT],
         }
+    }
+
+    fn panel_for_flag(&self, flag_bit: u32) -> FlyoutPanelSpec {
+        self.flyout_panels[flyout_flag_to_index(flag_bit)]
     }
 }
 
@@ -321,6 +322,7 @@ struct TrackedFlyoutTarget {
     dispatcher: CoreDispatcher,
     cached_blur: Mutex<Option<XamlBlurBrushHandle>>,
     cached_transparent: Mutex<Option<ISolidColorBrush>>,
+    cached_solid: Mutex<Option<ISolidColorBrush>>,
     applying: AtomicBool,
 }
 
@@ -328,7 +330,32 @@ unsafe impl Send for TrackedFlyoutTarget {}
 unsafe impl Sync for TrackedFlyoutTarget {}
 
 impl TrackedFlyoutTarget {
-    fn maybe_capture_lazy_orig_bg(&self, target: &BgTarget, our_raw: *mut c_void) {
+    fn is_our_brush_raw(&self, raw: *mut c_void) -> bool {
+        if let Ok(g) = self.cached_blur.lock() {
+            if g.as_ref().is_some_and(|h| h.brush().as_raw() == raw) {
+                return true;
+            }
+        }
+        if let Ok(g) = self.cached_transparent.lock() {
+            if g.as_ref()
+                .and_then(|s| s.cast::<IBrush>().ok())
+                .is_some_and(|b| b.as_raw() == raw)
+            {
+                return true;
+            }
+        }
+        if let Ok(g) = self.cached_solid.lock() {
+            if g.as_ref()
+                .and_then(|s| s.cast::<IBrush>().ok())
+                .is_some_and(|b| b.as_raw() == raw)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn maybe_capture_lazy_orig_bg(&self, target: &BgTarget) {
         let Ok(mut orig) = self.orig_bg.lock() else {
             return;
         };
@@ -336,44 +363,45 @@ impl TrackedFlyoutTarget {
             return;
         }
         if let Some(cur) = unsafe { target.get_background() } {
-            if cur.as_raw() != our_raw {
+            if !self.is_our_brush_raw(cur.as_raw()) {
                 *orig = Some(cur);
             }
         }
     }
 
-    fn apply(&self, flyout_mask: u32, opacity_u8: u32, tint_rgb: u32) {
+    fn get_or_create_transparent(&self) -> Option<IBrush> {
+        let mut cache = self.cached_transparent.lock().unwrap();
+        if cache.is_none() {
+            *cache = create_solid_color_brush(WinRtColor {
+                a: 0,
+                r: 0,
+                g: 0,
+                b: 0,
+            });
+        }
+        cache.as_ref().and_then(|s| s.cast::<IBrush>().ok())
+    }
+
+    fn apply(&self, spec: FlyoutPanelSpec) {
         if self.applying.swap(true, Ordering::AcqRel) {
             return;
         }
         let _guard = ReentryGuard(&self.applying);
 
-        let enabled = (flyout_mask & self.flag_bit) != 0;
+        let style = spec.style_code();
+        let active = style != FLYOUT_STYLE_NORMAL;
         match self.role {
             FlyoutRole::HideOverlay => unsafe {
-                let op = if enabled { 0.0 } else { self.orig_opacity };
+                let op = if active { 0.0 } else { self.orig_opacity };
                 let _ = self.ui_elem.put_Opacity(op);
             },
             FlyoutRole::ClearBackground => {
                 let Some(ref target) = self.bg_target else {
                     return;
                 };
-                if enabled {
-                    // 先取/建画刷并在锁外调用 put_background，彻底杜绝 OnElementStateChanged 重入死锁
-                    let brush_opt = {
-                        let mut cache = self.cached_transparent.lock().unwrap();
-                        if cache.is_none() {
-                            *cache = create_solid_color_brush(WinRtColor {
-                                a: 0,
-                                r: 0,
-                                g: 0,
-                                b: 0,
-                            });
-                        }
-                        cache.as_ref().and_then(|s| s.cast::<IBrush>().ok())
-                    };
-                    if let Some(b) = brush_opt {
-                        self.maybe_capture_lazy_orig_bg(target, b.as_raw());
+                if active {
+                    self.maybe_capture_lazy_orig_bg(target);
+                    if let Some(b) = self.get_or_create_transparent() {
                         unsafe {
                             target.put_background(Some(&b));
                         }
@@ -389,48 +417,74 @@ impl TrackedFlyoutTarget {
                 let Some(ref target) = self.bg_target else {
                     return;
                 };
-                if enabled {
-                    let op_u8 = opacity_u8.min(220) as u8;
-                    let tint = WinRtColor {
-                        a: op_u8,
-                        r: ((tint_rgb >> 16) & 0xFF) as u8,
-                        g: ((tint_rgb >> 8) & 0xFF) as u8,
-                        b: (tint_rgb & 0xFF) as u8,
-                    };
-
-                    // 先更新/创建画刷并 clone IBrush，释放锁后再调用 put_background，杜绝重入死锁
-                    let brush_opt = {
-                        let mut cache = self.cached_blur.lock().unwrap();
-                        if let Some(ref blur_handle) = *cache {
-                            blur_handle.update(20.0, tint);
-                        } else {
-                            *cache = XamlBlurBrushHandle::create(&self.ui_elem, 20.0, tint);
-                        }
-                        cache.as_ref().map(|h| h.brush().clone())
-                    };
-                    if let Some(b) = brush_opt {
-                        self.maybe_capture_lazy_orig_bg(target, b.as_raw());
+                match style {
+                    FLYOUT_STYLE_NORMAL => {
+                        let orig = self.orig_bg.lock().ok().and_then(|g| g.clone());
                         unsafe {
-                            target.put_background(Some(&b));
+                            target.put_background(orig.as_ref());
                         }
                     }
-                } else {
-                    let orig = self.orig_bg.lock().ok().and_then(|g| g.clone());
-                    unsafe {
-                        target.put_background(orig.as_ref());
+                    FLYOUT_STYLE_CLEAR => {
+                        self.maybe_capture_lazy_orig_bg(target);
+                        if let Some(b) = self.get_or_create_transparent() {
+                            unsafe {
+                                target.put_background(Some(&b));
+                            }
+                        }
                     }
+                    FLYOUT_STYLE_BLUR | FLYOUT_STYLE_ACRYLIC => {
+                        self.maybe_capture_lazy_orig_bg(target);
+                        let blur = spec.blur_radius();
+                        let tint = WinRtColor::from_argb(spec.argb);
+                        let brush_opt = {
+                            let mut cache = self.cached_blur.lock().unwrap();
+                            if let Some(ref blur_handle) = *cache {
+                                blur_handle.update(blur, tint);
+                            } else {
+                                *cache = XamlBlurBrushHandle::create(&self.ui_elem, blur, tint);
+                            }
+                            cache.as_ref().map(|h| h.brush().clone())
+                        };
+                        if let Some(b) = brush_opt {
+                            unsafe {
+                                target.put_background(Some(&b));
+                            }
+                        }
+                    }
+                    FLYOUT_STYLE_OPAQUE => {
+                        self.maybe_capture_lazy_orig_bg(target);
+                        let color = WinRtColor::from_argb(spec.argb);
+                        let brush_opt = {
+                            let mut cache = self.cached_solid.lock().unwrap();
+                            if let Some(ref solid) = *cache {
+                                unsafe {
+                                    let _ = solid.put_Color(color);
+                                }
+                            } else {
+                                *cache = create_solid_color_brush(color);
+                            }
+                            cache.as_ref().and_then(|s| s.cast::<IBrush>().ok())
+                        };
+                        if let Some(b) = brush_opt {
+                            unsafe {
+                                target.put_background(Some(&b));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
 }
 
-/// 兜底：追踪未在静态清单中的其他原生 UWP / WinUI 2 AcrylicBrush，按所属面板独立开关控制
+/// 兜底：追踪未在静态清单中的其他原生 UWP / WinUI 2 AcrylicBrush，按所属面板独立样式控制
 struct TrackedFlyoutBrush {
     brush_key: usize,
     flag_bit: u32,
     acrylic: AnyAcrylicBrush,
     dispatcher: CoreDispatcher,
+    orig_tint_color: WinRtColor,
     orig_tint_opacity: f64,
     orig_luminosity: Option<IInspectable>,
     orig_always_fallback: bool,
@@ -440,17 +494,42 @@ unsafe impl Send for TrackedFlyoutBrush {}
 unsafe impl Sync for TrackedFlyoutBrush {}
 
 impl TrackedFlyoutBrush {
-    fn apply(&self, flyout_mask: u32, opacity_u8: u32) {
-        let enabled = (flyout_mask & self.flag_bit) != 0;
-        if enabled {
-            let op = (opacity_u8.min(220) as f64 / 255.0).clamp(0.0, 0.86);
-            self.acrylic.put_always_use_fallback(false);
-            self.acrylic.put_tint_opacity(op);
-            self.acrylic.set_luminosity(Some((op * 0.55).clamp(0.0, 0.68)));
-        } else {
-            self.acrylic.put_tint_opacity(self.orig_tint_opacity);
-            self.acrylic.put_always_use_fallback(self.orig_always_fallback);
-            self.acrylic.restore_luminosity_obj(&self.orig_luminosity);
+    fn apply(&self, spec: FlyoutPanelSpec) {
+        match spec.style_code() {
+            FLYOUT_STYLE_NORMAL => {
+                self.acrylic.put_tint_color(self.orig_tint_color);
+                self.acrylic.put_tint_opacity(self.orig_tint_opacity);
+                self.acrylic.put_always_use_fallback(self.orig_always_fallback);
+                self.acrylic.restore_luminosity_obj(&self.orig_luminosity);
+            }
+            FLYOUT_STYLE_CLEAR => {
+                self.acrylic.put_always_use_fallback(false);
+                self.acrylic.put_tint_opacity(0.0);
+                self.acrylic.set_luminosity(Some(0.0));
+            }
+            FLYOUT_STYLE_BLUR => {
+                let c = WinRtColor::from_argb(spec.argb | 0xFF00_0000);
+                self.acrylic.put_always_use_fallback(false);
+                self.acrylic.put_tint_color(c);
+                self.acrylic.put_tint_opacity(0.05);
+                self.acrylic.set_luminosity(Some(0.03));
+            }
+            FLYOUT_STYLE_ACRYLIC => {
+                let c = WinRtColor::from_argb(spec.argb | 0xFF00_0000);
+                let op = (((spec.argb >> 24) & 0xFF) as f64 / 255.0).clamp(0.0, 1.0);
+                self.acrylic.put_always_use_fallback(false);
+                self.acrylic.put_tint_color(c);
+                self.acrylic.put_tint_opacity(op);
+                self.acrylic.set_luminosity(Some((op * 0.65).clamp(0.0, 0.90)));
+            }
+            FLYOUT_STYLE_OPAQUE => {
+                let c = WinRtColor::from_argb(spec.argb | 0xFF00_0000);
+                let op = (((spec.argb >> 24) & 0xFF) as f64 / 255.0).clamp(0.0, 1.0);
+                self.acrylic.put_tint_color(c);
+                self.acrylic.put_tint_opacity(op);
+                self.acrylic.put_always_use_fallback(true);
+            }
+            _ => {}
         }
     }
 }
@@ -586,9 +665,7 @@ impl TaskbarTapSite {
                 bg_mode: s.bg_mode.load(Ordering::Acquire),
                 tint_argb: s.tint_argb.load(Ordering::Acquire),
                 hide_border: s.hide_border.load(Ordering::Acquire) != 0,
-                flyout_mask: s.flyout_mask.load(Ordering::Acquire),
-                flyout_tint_opacity: s.flyout_tint_opacity.load(Ordering::Acquire),
-                flyout_tint_rgb: s.flyout_tint_rgb.load(Ordering::Acquire),
+                flyout_panels: s.read_flyout_panels(),
             };
         }
 
@@ -603,9 +680,7 @@ impl TaskbarTapSite {
                     bg_mode: XAML_BG_RESTORE,
                     tint_argb: 0,
                     hide_border: false,
-                    flyout_mask: snap.flyout_mask,
-                    flyout_tint_opacity: snap.flyout_tint_opacity,
-                    flyout_tint_rgb: snap.flyout_tint_rgb,
+                    flyout_panels: snap.panels,
                 };
             }
         }
@@ -698,9 +773,7 @@ impl TaskbarTapSite {
                         bg_mode: ch.state().bg_mode.load(Ordering::Acquire),
                         tint_argb: ch.state().tint_argb.load(Ordering::Acquire),
                         hide_border: ch.state().hide_border.load(Ordering::Acquire) != 0,
-                        flyout_mask: ch.state().flyout_mask.load(Ordering::Acquire),
-                        flyout_tint_opacity: ch.state().flyout_tint_opacity.load(Ordering::Acquire),
-                        flyout_tint_rgb: ch.state().flyout_tint_rgb.load(Ordering::Acquire),
+                        flyout_panels: ch.state().read_flyout_panels(),
                     };
                     if wait_res == WAIT_OBJECT_0 || last_applied != Some(desired) {
                         Self::dispatch_all(&inner_arc, desired);
@@ -716,7 +789,7 @@ impl TaskbarTapSite {
                 // 若检测到更高版本的主程序接管，立即彻底静默退出，绝不与新版争夺画刷控制权！
                 // 同时对单次瞬态文件读取失败做 3 次连续容错，杜绝并发 I/O 导致的偶发闪回。
                 let my_gen = ACTIVE_SITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-                let mut last_applied: Option<(u32, u32, u32)> = None;
+                let mut last_applied: Option<[FlyoutPanelSpec; FLYOUT_COUNT]> = None;
                 let mut miss_streak: u32 = 0;
                 loop {
                     if stopped.load(Ordering::Acquire)
@@ -760,9 +833,7 @@ impl TaskbarTapSite {
                                     bg_mode: XAML_BG_RESTORE,
                                     tint_argb: 0,
                                     hide_border: false,
-                                    flyout_mask: raw.flyout_mask,
-                                    flyout_tint_opacity: raw.flyout_tint_opacity,
-                                    flyout_tint_rgb: raw.flyout_tint_rgb,
+                                    flyout_panels: raw.panels,
                                 }
                             }
                         }
@@ -775,14 +846,9 @@ impl TaskbarTapSite {
                         }
                     };
 
-                    let cur = (
-                        desired.flyout_mask,
-                        desired.flyout_tint_opacity,
-                        desired.flyout_tint_rgb,
-                    );
-                    if last_applied != Some(cur) {
+                    if last_applied != Some(desired.flyout_panels) {
                         Self::dispatch_all(&inner_arc, desired);
-                        last_applied = Some(cur);
+                        last_applied = Some(desired.flyout_panels);
                     }
                 }
             }
@@ -818,11 +884,9 @@ impl TaskbarTapSite {
         for tgt in targets {
             let dispatcher = tgt.dispatcher.clone();
             let tgt_clone = tgt.clone();
-            let mask = desired.flyout_mask;
-            let op = desired.flyout_tint_opacity;
-            let rgb = desired.flyout_tint_rgb;
+            let spec = desired.panel_for_flag(tgt.flag_bit);
             let handler = DispatchedHandler::new(move || {
-                tgt_clone.apply(mask, op, rgb);
+                tgt_clone.apply(spec);
                 Ok(())
             });
             let _ = dispatcher.RunAsync(CoreDispatcherPriority::Normal, &handler);
@@ -831,10 +895,9 @@ impl TaskbarTapSite {
         for fly in brushes {
             let dispatcher = fly.dispatcher.clone();
             let fly_clone = fly.clone();
-            let mask = desired.flyout_mask;
-            let op = desired.flyout_tint_opacity;
+            let spec = desired.panel_for_flag(fly.flag_bit);
             let handler = DispatchedHandler::new(move || {
-                fly_clone.apply(mask, op);
+                fly_clone.apply(spec);
                 Ok(())
             });
             let _ = dispatcher.RunAsync(CoreDispatcherPriority::Normal, &handler);
@@ -966,10 +1029,10 @@ impl IObjectWithSite_Impl for TaskbarTapSite_Impl {
                 icon.detach_on_ui_thread();
             }
             for tgt in targets {
-                tgt.apply(0, 45, 0x00E6_E6E6);
+                tgt.apply(FlyoutPanelSpec::disabled());
             }
             for fly in brushes {
-                fly.apply(0, 45);
+                fly.apply(FlyoutPanelSpec::disabled());
             }
 
             if let Some(vts) = vts {
@@ -1202,16 +1265,13 @@ unsafe fn attach_flyout_target(
     } else {
         return;
     };
+    let spec = desired.panel_for_flag(flag_bit);
     if let Some(existing) = existing_opt {
         if is_real_handle && handle_key != 0 {
             existing.handle.store(handle_key, Ordering::Release);
         }
-        if (desired.flyout_mask & flag_bit) != 0 {
-            existing.apply(
-                desired.flyout_mask,
-                desired.flyout_tint_opacity,
-                desired.flyout_tint_rgb,
-            );
+        if spec.is_active() {
+            existing.apply(spec);
         }
         return;
     }
@@ -1251,15 +1311,12 @@ unsafe fn attach_flyout_target(
         dispatcher,
         cached_blur: Mutex::new(None),
         cached_transparent: Mutex::new(None),
+        cached_solid: Mutex::new(None),
         applying: AtomicBool::new(false),
     });
 
-    if (desired.flyout_mask & flag_bit) != 0 {
-        tracked.apply(
-            desired.flyout_mask,
-            desired.flyout_tint_opacity,
-            desired.flyout_tint_rgb,
-        );
+    if spec.is_active() {
+        tracked.apply(spec);
     }
 
     let mut newly_added = false;
@@ -1300,7 +1357,7 @@ unsafe fn attach_flyout_target(
                 }
                 TaskbarTapSite::read_desired(&g.channel, &g.state_file)
             };
-            tgt_low.apply(d.flyout_mask, d.flyout_tint_opacity, d.flyout_tint_rgb);
+            tgt_low.apply(d.panel_for_flag(tgt_low.flag_bit));
             Ok(())
         });
         let _ = disp_low.RunAsync(CoreDispatcherPriority::Low, &handler_low);
@@ -1321,7 +1378,7 @@ unsafe fn attach_flyout_target(
                         }
                         TaskbarTapSite::read_desired(&g.channel, &g.state_file)
                     };
-                    tgt_delay.apply(d.flyout_mask, d.flyout_tint_opacity, d.flyout_tint_rgb);
+                    tgt_delay.apply(d.panel_for_flag(tgt_delay.flag_bit));
                     Ok(())
                 });
                 let _ = disp_delay.RunAsync(CoreDispatcherPriority::Normal, &handler);
@@ -1505,6 +1562,7 @@ impl IVisualTreeServiceCallback_Impl for TaskbarTapSite_Impl {
                 return S_OK;
             };
 
+            let orig_tint_color = acrylic.get_tint_color();
             let orig_tint_opacity = acrylic.get_tint_opacity();
             let orig_always_fallback = acrylic.get_always_use_fallback();
             let orig_luminosity = acrylic.get_luminosity_obj();
@@ -1515,13 +1573,15 @@ impl IVisualTreeServiceCallback_Impl for TaskbarTapSite_Impl {
                 flag_bit,
                 acrylic,
                 dispatcher,
+                orig_tint_color,
                 orig_tint_opacity,
                 orig_luminosity,
                 orig_always_fallback,
             });
 
-            if (desired.flyout_mask & flag_bit) != 0 {
-                tracked_fly.apply(desired.flyout_mask, desired.flyout_tint_opacity);
+            let spec = desired.panel_for_flag(flag_bit);
+            if spec.is_active() {
+                tracked_fly.apply(spec);
             }
 
             if let Ok(mut guard) = self.inner.lock() {
@@ -1653,11 +1713,7 @@ impl IVisualTreeServiceCallback2_Impl for TaskbarTapSite_Impl {
             target.apply(desired);
         }
         if let Some(ft) = fly_opt {
-            ft.apply(
-                desired.flyout_mask,
-                desired.flyout_tint_opacity,
-                desired.flyout_tint_rgb,
-            );
+            ft.apply(desired.panel_for_flag(ft.flag_bit));
         }
         S_OK
     }

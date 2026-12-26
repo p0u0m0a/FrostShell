@@ -1,6 +1,7 @@
 use frost_shared::{
-    to_wide_null, Appearance, FlyoutStateSnapshot, SharedStateChannel, TaskbarStyle,
-    FLYOUT_STATE_FILENAME, SHM_MAGIC, SHM_VERSION, TAP_CLSID,
+    panels_active_mask, to_wide_null, Appearance, FlyoutPanelSpec, FlyoutStateSnapshot,
+    SharedStateChannel, TaskbarStyle, FLYOUT_COUNT, FLYOUT_STATE_FILENAME, SHM_MAGIC, SHM_VERSION,
+    TAP_CLSID,
 };
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -412,26 +413,26 @@ fn ensure_appcontainer_acl(path: &Path, flag: &AtomicBool, perm: &str) {
     flag.store(true, Ordering::Release);
 }
 
-pub fn flyout_theme_tint_rgb() -> u32 {
-    if is_system_light_theme() {
-        0x00E6_E6E6
-    } else {
-        0x0028_2828
-    }
-}
-
 /// 写入供 AppContainer 宿主（开始菜单/搜索/输入法/控制中心等）跨沙箱读取的轻量状态文件
-pub fn write_flyout_state_file(flyout_mask: u32, opacity: u8, shutdown: bool) {
+pub fn write_flyout_state_file(panels: [FlyoutPanelSpec; FLYOUT_COUNT], shutdown: bool) {
     let path = flyout_state_file_path();
+    let flyout_mask = if shutdown {
+        0
+    } else {
+        panels_active_mask(&panels)
+    };
     let snap = FlyoutStateSnapshot {
         magic: SHM_MAGIC,
         version: SHM_VERSION,
         host_pid: std::process::id(),
         shutdown: if shutdown { 1 } else { 0 },
         flyout_mask,
-        flyout_tint_opacity: (opacity as u32).min(220),
-        flyout_tint_rgb: flyout_theme_tint_rgb(),
         _pad: 0,
+        panels: if shutdown {
+            [FlyoutPanelSpec::disabled(); FLYOUT_COUNT]
+        } else {
+            panels
+        },
         heartbeat_ms: FlyoutStateSnapshot::now_ms(),
     };
     snap.write_to_file(&path);
@@ -892,7 +893,7 @@ impl<'a> Drop for ResetFlag<'a> {
 
 /// 退出前优雅还原所有任务栏样式与 Win11 系统面板原貌
 pub fn restore_all_taskbars(channel: &SharedStateChannel) {
-    write_flyout_state_file(0, 45, true);
+    write_flyout_state_file([FlyoutPanelSpec::disabled(); FLYOUT_COUNT], true);
     channel.request_shutdown();
     let taskbars = enumerate_taskbars();
     let normal = Appearance::normal();

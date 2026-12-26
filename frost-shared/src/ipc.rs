@@ -1,3 +1,4 @@
+use crate::config::TaskbarStyle;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -10,17 +11,18 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{CreateEventW, OpenEventW, SetEvent, EVENT_ALL_ACCESS};
 
-/// FrostShell TAP COM 类唯一标识 v4: {BE8EF2A1-9D5C-B7D3-8EA6-5C93ED76F254}
-pub const TAP_CLSID: GUID = GUID::from_u128(0xbe8ef2a1_9d5c_b7d3_8ea6_5c93ed76f254);
+/// FrostShell TAP COM 类唯一标识 v5: {CF9F03B2-AE6D-C8E4-9FB7-6DA4FE870365}
+pub const TAP_CLSID: GUID = GUID::from_u128(0xcf9f03b2_ae6d_c8e4_9fb7_6da4fe870365);
 
 pub const SHM_MAGIC: u32 = 0x4652_5354; // "FRST"
-pub const SHM_VERSION: u32 = 4;
+pub const SHM_VERSION: u32 = 5;
 
-pub const SHM_NAME_STR: &str = "Local\\FrostShellState_v4";
-pub const EVENT_NAME_STR: &str = "Local\\FrostShellEvent_v4";
+pub const SHM_NAME_STR: &str = "Local\\FrostShellState_v5";
+pub const EVENT_NAME_STR: &str = "Local\\FrostShellEvent_v5";
 pub const FLYOUT_STATE_FILENAME: &str = "frostshell_state.bin";
 
-/// 5 大系统弹出面板独立模糊化位掩码
+/// 5 大系统弹出面板数量与独立位掩码
+pub const FLYOUT_COUNT: usize = 5;
 pub const FLYOUT_FLAG_OVERFLOW: u32 = 1 << 0;
 pub const FLYOUT_FLAG_START_MENU: u32 = 1 << 1;
 pub const FLYOUT_FLAG_CONTROL_CENTER: u32 = 1 << 2;
@@ -32,13 +34,88 @@ pub const FLYOUT_FLAG_ALL: u32 = FLYOUT_FLAG_OVERFLOW
     | FLYOUT_FLAG_NOTIFICATIONS
     | FLYOUT_FLAG_INPUT_SWITCHER;
 
+pub fn flyout_flag_to_index(flag_bit: u32) -> usize {
+    let idx = flag_bit.trailing_zeros() as usize;
+    if idx < FLYOUT_COUNT {
+        idx
+    } else {
+        0
+    }
+}
+
+/// 系统面板线协议样式码
+pub const FLYOUT_STYLE_NORMAL: u32 = 0;
+pub const FLYOUT_STYLE_CLEAR: u32 = 1;
+pub const FLYOUT_STYLE_BLUR: u32 = 2;
+pub const FLYOUT_STYLE_ACRYLIC: u32 = 3;
+pub const FLYOUT_STYLE_OPAQUE: u32 = 4;
+
+/// 单个系统面板的跨进程紧凑视觉描述（8 字节）
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlyoutPanelSpec {
+    /// 低 8 位: FLYOUT_STYLE_*，位 8..16: blur_radius (4..=40)
+    pub mode_blur: u32,
+    /// 0xAARRGGBB
+    pub argb: u32,
+}
+
+impl FlyoutPanelSpec {
+    pub const fn disabled() -> Self {
+        Self {
+            mode_blur: FLYOUT_STYLE_NORMAL,
+            argb: 0,
+        }
+    }
+
+    pub fn pack(enabled: bool, style: TaskbarStyle, argb: u32, blur_radius: u8) -> Self {
+        if !enabled || style == TaskbarStyle::Normal {
+            return Self::disabled();
+        }
+        let code = match style {
+            TaskbarStyle::Normal => FLYOUT_STYLE_NORMAL,
+            TaskbarStyle::Clear => FLYOUT_STYLE_CLEAR,
+            TaskbarStyle::Blur => FLYOUT_STYLE_BLUR,
+            TaskbarStyle::Acrylic => FLYOUT_STYLE_ACRYLIC,
+            TaskbarStyle::Opaque => FLYOUT_STYLE_OPAQUE,
+        };
+        let blur = blur_radius.clamp(4, 40) as u32;
+        Self {
+            mode_blur: code | (blur << 8),
+            argb,
+        }
+    }
+
+    pub const fn style_code(self) -> u32 {
+        self.mode_blur & 0xFF
+    }
+
+    pub fn blur_radius(self) -> f32 {
+        (((self.mode_blur >> 8) & 0xFF) as u8).clamp(4, 40) as f32
+    }
+
+    pub const fn is_active(self) -> bool {
+        self.style_code() != FLYOUT_STYLE_NORMAL
+    }
+}
+
+pub fn panels_active_mask(panels: &[FlyoutPanelSpec; FLYOUT_COUNT]) -> u32 {
+    let mut mask = 0u32;
+    for (i, p) in panels.iter().enumerate() {
+        if p.is_active() {
+            mask |= 1u32 << i;
+        }
+    }
+    mask
+}
+
 /// Win11 XAML BackgroundFill 渲染模式
 pub const XAML_BG_RESTORE: u32 = 0; // 系统原色：恢复原始 Brush 与不透明度 1.0
 pub const XAML_BG_HIDE: u32 = 1;    // 隐藏 BackgroundFill（完全透明 / Blur / Acrylic 由底层 WCA 渲染）
 pub const XAML_BG_ACRYLIC: u32 = 2; // 预留：原生 XAML AcrylicBrush
 pub const XAML_BG_SOLID: u32 = 3;   // 原生 Win11 XAML SolidColorBrush（精确 ARGB 纯色/半透明）
 
-/// 供 AppContainer 宿主（开始菜单/搜索/输入法/控制中心等）跨沙箱只读同步的轻量状态文件结构
+/// 供 AppContainer 宿主（开始菜单/搜索/输入法/控制中心等）跨沙箱只读同步的轻量状态文件结构（72 字节，8 字节对齐）
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FlyoutStateSnapshot {
@@ -46,10 +123,9 @@ pub struct FlyoutStateSnapshot {
     pub version: u32,
     pub host_pid: u32,
     pub shutdown: u32,
-    pub flyout_mask: u32,         // FLYOUT_FLAG_* 独立开关位掩码
-    pub flyout_tint_opacity: u32, // 0..=220
-    pub flyout_tint_rgb: u32,     // 0x00RRGGBB
+    pub flyout_mask: u32,
     pub _pad: u32,
+    pub panels: [FlyoutPanelSpec; FLYOUT_COUNT],
     pub heartbeat_ms: u64,
 }
 
@@ -120,8 +196,8 @@ pub struct TapSharedState {
     pub icon_bounce_enabled: AtomicU32,
     pub icon_bounce_height: AtomicU32,
     pub flyout_mask: AtomicU32,
-    pub flyout_tint_opacity: AtomicU32,
-    pub flyout_tint_rgb: AtomicU32,
+    pub flyout_mode_blur: [AtomicU32; FLYOUT_COUNT],
+    pub flyout_argb: [AtomicU32; FLYOUT_COUNT],
     pub tap_connected: AtomicU32,
     pub tap_bg_count: AtomicU32,
     pub tap_stroke_count: AtomicU32,
@@ -142,9 +218,11 @@ impl TapSharedState {
         self.tint_argb.store(0, Ordering::Release);
         self.icon_bounce_enabled.store(1, Ordering::Release);
         self.icon_bounce_height.store(8, Ordering::Release);
-        self.flyout_mask.store(FLYOUT_FLAG_ALL, Ordering::Release);
-        self.flyout_tint_opacity.store(45, Ordering::Release);
-        self.flyout_tint_rgb.store(0x00E6_E6E6, Ordering::Release);
+        self.flyout_mask.store(0, Ordering::Release);
+        for i in 0..FLYOUT_COUNT {
+            self.flyout_mode_blur[i].store(FLYOUT_STYLE_NORMAL, Ordering::Release);
+            self.flyout_argb[i].store(0, Ordering::Release);
+        }
         self.tap_connected.store(0, Ordering::Release);
         self.tap_bg_count.store(0, Ordering::Release);
         self.tap_stroke_count.store(0, Ordering::Release);
@@ -153,6 +231,15 @@ impl TapSharedState {
         self.tap_ime_count.store(0, Ordering::Release);
         self.tap_last_hr.store(0, Ordering::Release);
         self.generation.store(1, Ordering::Release);
+    }
+
+    pub fn read_flyout_panels(&self) -> [FlyoutPanelSpec; FLYOUT_COUNT] {
+        let mut out = [FlyoutPanelSpec::disabled(); FLYOUT_COUNT];
+        for (i, slot) in out.iter_mut().enumerate() {
+            slot.mode_blur = self.flyout_mode_blur[i].load(Ordering::Acquire);
+            slot.argb = self.flyout_argb[i].load(Ordering::Acquire);
+        }
+        out
     }
 }
 
@@ -246,33 +333,35 @@ impl SharedStateChannel {
         hide_border: bool,
         icon_bounce_enabled: bool,
         icon_bounce_height: i32,
-        flyout_mask: u32,
-        flyout_tint_opacity: u8,
-        flyout_tint_rgb: u32,
+        flyout_panels: [FlyoutPanelSpec; FLYOUT_COUNT],
     ) {
         let s = self.state();
         let hline = if hide_border { 1 } else { 0 };
         let bounce_on = if icon_bounce_enabled { 1 } else { 0 };
         let bounce_h = icon_bounce_height.clamp(3, 16) as u32;
-        let fly_mask = flyout_mask & FLYOUT_FLAG_ALL;
-        let fly_op = (flyout_tint_opacity as u32).min(220);
-        let fly_rgb = flyout_tint_rgb & 0x00FF_FFFF;
+        let fly_mask = panels_active_mask(&flyout_panels) & FLYOUT_FLAG_ALL;
 
         let prev_mode = s.bg_mode.swap(bg_mode, Ordering::AcqRel);
         let prev_argb = s.tint_argb.swap(tint_argb, Ordering::AcqRel);
         let prev_line = s.hide_border.swap(hline, Ordering::AcqRel);
-        let prev_fly_mask = s.flyout_mask.swap(fly_mask, Ordering::AcqRel);
-        let prev_fly_op = s.flyout_tint_opacity.swap(fly_op, Ordering::AcqRel);
-        let prev_fly_rgb = s.flyout_tint_rgb.swap(fly_rgb, Ordering::AcqRel);
+        let prev_mask = s.flyout_mask.swap(fly_mask, Ordering::AcqRel);
         s.icon_bounce_enabled.store(bounce_on, Ordering::Release);
         s.icon_bounce_height.store(bounce_h, Ordering::Release);
+
+        let mut any_panel_changed = false;
+        for (i, spec) in flyout_panels.iter().enumerate() {
+            let pm = s.flyout_mode_blur[i].swap(spec.mode_blur, Ordering::AcqRel);
+            let pa = s.flyout_argb[i].swap(spec.argb, Ordering::AcqRel);
+            if pm != spec.mode_blur || pa != spec.argb {
+                any_panel_changed = true;
+            }
+        }
 
         if prev_mode != bg_mode
             || prev_argb != tint_argb
             || prev_line != hline
-            || prev_fly_mask != fly_mask
-            || prev_fly_op != fly_op
-            || prev_fly_rgb != fly_rgb
+            || prev_mask != fly_mask
+            || any_panel_changed
         {
             s.generation.fetch_add(1, Ordering::AcqRel);
             self.notify();
@@ -290,6 +379,10 @@ impl SharedStateChannel {
         s.hide_border.store(0, Ordering::Release);
         s.icon_bounce_enabled.store(0, Ordering::Release);
         s.flyout_mask.store(0, Ordering::Release);
+        for i in 0..FLYOUT_COUNT {
+            s.flyout_mode_blur[i].store(FLYOUT_STYLE_NORMAL, Ordering::Release);
+            s.flyout_argb[i].store(0, Ordering::Release);
+        }
         s.shutdown.store(1, Ordering::Release);
         s.generation.fetch_add(1, Ordering::AcqRel);
         self.notify();

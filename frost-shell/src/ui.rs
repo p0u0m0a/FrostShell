@@ -3,15 +3,14 @@ use crate::conflict;
 use crate::detector::{capture_system_snapshot, resolve_scene};
 use crate::icon::create_app_icon;
 use crate::taskbar::{
-    apply_composition, attached_flyout_host_count, enumerate_taskbars, flyout_theme_tint_rgb,
-    force_reapply_composition, get_windows_build, is_system_light_theme, is_windows_11,
-    reset_input_switcher_gate, restore_all_taskbars, tap_runtime_dir,
-    trigger_active_host_tap_injection, trigger_input_switcher_fast_scan,
-    trigger_win11_tap_injection, write_flyout_state_file,
+    apply_composition, attached_flyout_host_count, enumerate_taskbars, force_reapply_composition,
+    get_windows_build, is_system_light_theme, is_windows_11, reset_input_switcher_gate,
+    restore_all_taskbars, tap_runtime_dir, trigger_active_host_tap_injection,
+    trigger_input_switcher_fast_scan, trigger_win11_tap_injection, write_flyout_state_file,
 };
 use frost_shared::{
-    to_wide_null, AppConfig, Appearance, SceneKind, SharedStateChannel, TaskbarStyle, SHM_VERSION,
-    XAML_BG_HIDE, XAML_BG_RESTORE, XAML_BG_SOLID,
+    to_wide_null, AppConfig, Appearance, FlyoutConfigs, FlyoutKind, FlyoutRule, SceneKind,
+    SharedStateChannel, TaskbarStyle, SHM_VERSION, XAML_BG_HIDE, XAML_BG_RESTORE, XAML_BG_SOLID,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -107,13 +106,18 @@ const IDC_AUTOSTART_ENABLE: i32 = 3041;
 const IDC_BOUNCE_ENABLE: i32 = 3042;
 const IDC_BOUNCE_SLIDER: i32 = 3043;
 const IDC_BOUNCE_VAL: i32 = 3044;
-const IDC_FLYOUT_OVERFLOW: i32 = 3045;
-const IDC_FLYOUT_START: i32 = 3046;
-const IDC_FLYOUT_CONTROL: i32 = 3047;
-const IDC_FLYOUT_NOTIF: i32 = 3048;
-const IDC_FLYOUT_INPUT: i32 = 3049;
-const IDC_FLYOUT_SLIDER: i32 = 3060;
-const IDC_FLYOUT_VAL: i32 = 3061;
+
+const IDC_FLYOUT_COMBO: i32 = 3060;
+const IDC_FLYOUT_ENABLE: i32 = 3061;
+const IDC_FLYOUT_STYLE_COMBO: i32 = 3062;
+const IDC_FLYOUT_APPLY_ALL: i32 = 3063;
+const IDC_FLYOUT_COLOR_PREVIEW: i32 = 3064;
+const IDC_FLYOUT_COLOR_HEX: i32 = 3065;
+const IDC_FLYOUT_COLOR_BTN: i32 = 3066;
+const IDC_FLYOUT_ALPHA_SLIDER: i32 = 3067;
+const IDC_FLYOUT_ALPHA_VAL: i32 = 3068;
+const IDC_FLYOUT_BLUR_SLIDER: i32 = 3069;
+const IDC_FLYOUT_BLUR_VAL: i32 = 3070;
 
 const IDC_BTN_SAVE: i32 = 3050;
 const IDC_BTN_RESET: i32 = 3051;
@@ -128,13 +132,17 @@ static EVENT_DIRTY: AtomicBool = AtomicBool::new(false);
 static HOST_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static SWATCH_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static SWATCH_BRUSH_RAW: AtomicIsize = AtomicIsize::new(0);
+static FLYOUT_SWATCH_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static FLYOUT_SWATCH_BRUSH_RAW: AtomicIsize = AtomicIsize::new(0);
 
 struct SettingsControls {
     hwnd: HWND,
     font_normal: HFONT,
     font_bold: HFONT,
     swatch_brush: HBRUSH,
+    flyout_swatch_brush: HBRUSH,
     selected_scene: SceneKind,
+    selected_flyout: FlyoutKind,
     custom_colors: [COLORREF; 16],
 
     status_label: HWND,
@@ -148,18 +156,22 @@ struct SettingsControls {
     alpha_val: HWND,
     show_line: HWND,
 
+    flyout_combo: HWND,
+    flyout_enable: HWND,
+    flyout_style_combo: HWND,
+    flyout_color_btn: HWND,
+    flyout_color_preview: HWND,
+    flyout_color_hex: HWND,
+    flyout_alpha_slider: HWND,
+    flyout_alpha_val: HWND,
+    flyout_blur_slider: HWND,
+    flyout_blur_val: HWND,
+
     dynamic_enable: HWND,
     autostart_enable: HWND,
     bounce_enable: HWND,
     bounce_slider: HWND,
     bounce_val: HWND,
-    flyout_overflow: HWND,
-    flyout_start: HWND,
-    flyout_control: HWND,
-    flyout_notif: HWND,
-    flyout_input: HWND,
-    flyout_slider: HWND,
-    flyout_val: HWND,
     syncing_ui: bool,
 }
 
@@ -404,11 +416,7 @@ pub fn run_app(channel: Arc<SharedStateChannel>, open_settings_on_start: bool) {
         autostart::sync_path_if_enabled();
         app.add_tray_icon();
         if app.is_win11 {
-            write_flyout_state_file(
-                app.config.flyout_mask(),
-                app.config.flyout_tint_opacity,
-                false,
-            );
+            app.write_flyout_snapshot(false);
             trigger_win11_tap_injection(app.channel.clone(), true);
         }
         app.apply_taskbar_tick();
@@ -593,15 +601,14 @@ impl AppRuntime {
                 }
                 TaskbarStyle::Opaque => (XAML_BG_SOLID, !app.show_line),
             };
+            let flyout_specs = self.config.flyouts.to_wire_specs(is_system_light_theme());
             self.channel.update_xaml_appearance(
                 bg_mode,
                 app.color,
                 hide_border,
                 self.config.icon_bounce_enabled,
                 self.config.icon_bounce_height,
-                self.config.flyout_mask(),
-                self.config.flyout_tint_opacity,
-                flyout_theme_tint_rgb(),
+                flyout_specs,
             );
             if burst_reapply || any_scene_changed {
                 // 通知 XAML TAP 立即重申 BackgroundFill 透明，彻底对抗 Win11 最大化 VisualState 回写
@@ -672,28 +679,28 @@ impl AppRuntime {
                 sep();
                 append(
                     IDM_TOGGLE_FLY_OVERFLOW,
-                    "模糊化：隐藏图标溢出栏",
-                    self.config.flyout_overflow_enabled,
+                    "面板美化：隐藏图标溢出栏",
+                    self.config.flyouts.overflow.enabled,
                 );
                 append(
                     IDM_TOGGLE_FLY_START,
-                    "模糊化：开始菜单",
-                    self.config.flyout_start_menu_enabled,
+                    "面板美化：开始菜单",
+                    self.config.flyouts.start_menu.enabled,
                 );
                 append(
                     IDM_TOGGLE_FLY_CONTROL,
-                    "模糊化：快捷控制中心",
-                    self.config.flyout_control_center_enabled,
+                    "面板美化：快捷控制中心",
+                    self.config.flyouts.control_center.enabled,
                 );
                 append(
                     IDM_TOGGLE_FLY_NOTIF,
-                    "模糊化：通知中心与日历",
-                    self.config.flyout_notifications_enabled,
+                    "面板美化：通知中心与日历",
+                    self.config.flyouts.notifications.enabled,
                 );
                 append(
                     IDM_TOGGLE_FLY_INPUT,
-                    "模糊化：键盘布局（输入法切换）",
-                    self.config.flyout_input_switcher_enabled,
+                    "面板美化：键盘布局（输入法切换）",
+                    self.config.flyouts.input_switcher.enabled,
                 );
             }
             append(IDM_TOGGLE_AUTOSTART, "开机自动启动", autostart::is_enabled());
@@ -730,6 +737,37 @@ impl AppRuntime {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn ensure_sensible_flyout_color(rule: &mut FlyoutRule) {
+        let light = is_system_light_theme();
+        let default_rgb: u32 = if light { 0x00E6_E6E6 } else { 0x0028_2828 };
+        match rule.style {
+            TaskbarStyle::Acrylic => {
+                if rule.alpha() == 0 {
+                    rule.set_alpha(if light { 45 } else { 55 });
+                }
+                if (rule.color & 0x00FF_FFFF) == 0 {
+                    rule.color = ((rule.alpha() as u32) << 24) | default_rgb;
+                }
+            }
+            TaskbarStyle::Opaque => {
+                if rule.alpha() == 0 {
+                    rule.set_alpha(210);
+                }
+                if (rule.color & 0x00FF_FFFF) == 0 {
+                    rule.color = ((rule.alpha() as u32) << 24) | default_rgb;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write_flyout_snapshot(&self, shutdown: bool) {
+        if self.is_win11 {
+            let specs = self.config.flyouts.to_wire_specs(is_system_light_theme());
+            write_flyout_state_file(specs, shutdown);
         }
     }
 
@@ -782,26 +820,26 @@ impl AppRuntime {
                 self.refresh_settings_ui();
             }
             IDM_TOGGLE_FLY_OVERFLOW => {
-                self.config.flyout_overflow_enabled = !self.config.flyout_overflow_enabled;
+                self.config.flyouts.overflow.enabled = !self.config.flyouts.overflow.enabled;
                 self.sync_flyout_changes();
             }
             IDM_TOGGLE_FLY_START => {
-                self.config.flyout_start_menu_enabled = !self.config.flyout_start_menu_enabled;
+                self.config.flyouts.start_menu.enabled = !self.config.flyouts.start_menu.enabled;
                 self.sync_flyout_changes();
             }
             IDM_TOGGLE_FLY_CONTROL => {
-                self.config.flyout_control_center_enabled =
-                    !self.config.flyout_control_center_enabled;
+                self.config.flyouts.control_center.enabled =
+                    !self.config.flyouts.control_center.enabled;
                 self.sync_flyout_changes();
             }
             IDM_TOGGLE_FLY_NOTIF => {
-                self.config.flyout_notifications_enabled =
-                    !self.config.flyout_notifications_enabled;
+                self.config.flyouts.notifications.enabled =
+                    !self.config.flyouts.notifications.enabled;
                 self.sync_flyout_changes();
             }
             IDM_TOGGLE_FLY_INPUT => {
-                self.config.flyout_input_switcher_enabled =
-                    !self.config.flyout_input_switcher_enabled;
+                self.config.flyouts.input_switcher.enabled =
+                    !self.config.flyouts.input_switcher.enabled;
                 self.sync_flyout_changes();
             }
             IDM_TOGGLE_AUTOSTART => {
@@ -810,11 +848,7 @@ impl AppRuntime {
                 self.refresh_settings_ui();
             }
             IDM_REINJECT_TAP => {
-                write_flyout_state_file(
-                    self.config.flyout_mask(),
-                    self.config.flyout_tint_opacity,
-                    false,
-                );
+                self.write_flyout_snapshot(false);
                 trigger_win11_tap_injection(self.channel.clone(), true);
                 self.force_reapply_ticks = 6;
                 self.apply_taskbar_tick();
@@ -830,13 +864,7 @@ impl AppRuntime {
 
     fn sync_flyout_changes(&mut self) {
         self.save_config();
-        if self.is_win11 {
-            write_flyout_state_file(
-                self.config.flyout_mask(),
-                self.config.flyout_tint_opacity,
-                false,
-            );
-        }
+        self.write_flyout_snapshot(false);
         self.apply_taskbar_tick();
         self.refresh_settings_ui();
     }
@@ -923,7 +951,7 @@ impl AppRuntime {
         let sc = |v: i32| ((v as f32) * scale).round() as i32;
 
         let win_w = sc(540);
-        let win_h = sc(604);
+        let win_h = sc(654);
         unsafe {
             let sw = GetSystemMetrics(SM_CXSCREEN);
             let sh = GetSystemMetrics(SM_CYSCREEN);
@@ -1001,15 +1029,15 @@ impl AppRuntime {
             false,
         );
 
-        // 分组 1：场景外观规则
+        // 分组 1：任务栏场景外观规则
         let _ = create_ctrl(
             "BUTTON",
-            " 场景外观规则 ",
+            " 任务栏场景外观规则 ",
             base | BS_GROUPBOX as u32,
             16,
-            48,
+            46,
             492,
-            218,
+            196,
             0,
             true,
         );
@@ -1019,7 +1047,7 @@ impl AppRuntime {
             "编辑场景：",
             base | SS_LEFT_BITS,
             32,
-            76,
+            74,
             80,
             22,
             0,
@@ -1030,7 +1058,7 @@ impl AppRuntime {
             "",
             base | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
             116,
-            72,
+            70,
             220,
             180,
             IDC_SCENE_COMBO,
@@ -1053,8 +1081,8 @@ impl AppRuntime {
             "启用此场景规则",
             base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
             352,
-            74,
-            140,
+            72,
+            144,
             22,
             IDC_SCENE_ENABLE,
             false,
@@ -1065,7 +1093,7 @@ impl AppRuntime {
             "透明样式：",
             base | SS_LEFT_BITS,
             32,
-            112,
+            108,
             80,
             22,
             0,
@@ -1076,7 +1104,7 @@ impl AppRuntime {
             "",
             base | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
             116,
-            108,
+            104,
             220,
             160,
             IDC_STYLE_COMBO,
@@ -1099,7 +1127,7 @@ impl AppRuntime {
             "显示顶部边框细线",
             base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
             352,
-            110,
+            106,
             144,
             22,
             IDC_SHOW_LINE,
@@ -1111,7 +1139,7 @@ impl AppRuntime {
             "混合颜色：",
             base | SS_LEFT_BITS,
             32,
-            150,
+            144,
             80,
             22,
             0,
@@ -1122,7 +1150,7 @@ impl AppRuntime {
             "",
             base | SS_SUNKEN_BITS,
             116,
-            147,
+            141,
             48,
             24,
             IDC_COLOR_PREVIEW,
@@ -1133,7 +1161,7 @@ impl AppRuntime {
             "#000000",
             base | SS_LEFT_BITS,
             174,
-            150,
+            144,
             82,
             22,
             IDC_COLOR_HEX,
@@ -1144,7 +1172,7 @@ impl AppRuntime {
             "选择颜色...",
             base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
             262,
-            145,
+            139,
             96,
             28,
             IDC_COLOR_BTN,
@@ -1156,7 +1184,7 @@ impl AppRuntime {
             "不透明度：",
             base | SS_LEFT_BITS,
             32,
-            190,
+            180,
             80,
             22,
             0,
@@ -1167,9 +1195,9 @@ impl AppRuntime {
             "",
             base | WS_TABSTOP.0 | TBS_HORZ | TBS_AUTOTICKS,
             112,
-            184,
+            175,
             270,
-            30,
+            28,
             IDC_ALPHA_SLIDER,
             false,
         );
@@ -1178,7 +1206,7 @@ impl AppRuntime {
             "0 (0%)",
             base | SS_LEFT_BITS,
             392,
-            190,
+            180,
             100,
             22,
             IDC_ALPHA_VAL,
@@ -1186,114 +1214,228 @@ impl AppRuntime {
         );
         let _ = create_ctrl(
             "STATIC",
-            "提示：完全透明与毛玻璃无需颜色；亚克力与纯色支持任意颜色与不透明度实时预览。",
+            "提示：完全透明与毛玻璃无需颜色；亚克力与纯色支持任意颜色与不透明度。",
             base | SS_LEFT_BITS,
             32,
-            232,
+            214,
             465,
-            22,
+            20,
             0,
             false,
         );
 
-        // 分组 2：系统面板模糊化（5 处独立开关）
+        // 分组 2：系统面板外观定制（5 处独立，与任务栏一致的完整自定义体验）
         let _ = create_ctrl(
             "BUTTON",
-            " 系统面板模糊化（独立开关） ",
+            " 系统面板外观定制（5 处独立） ",
             base | BS_GROUPBOX as u32,
             16,
-            276,
+            252,
             492,
-            126,
+            206,
             0,
             true,
         );
-        let flyout_overflow = create_ctrl(
-            "BUTTON",
-            "溢出托盘（隐藏图标）",
-            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-            32,
-            302,
-            165,
-            22,
-            IDC_FLYOUT_OVERFLOW,
-            false,
-        );
-        let flyout_start = create_ctrl(
-            "BUTTON",
-            "开始菜单",
-            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-            204,
-            302,
-            110,
-            22,
-            IDC_FLYOUT_START,
-            false,
-        );
-        let flyout_control = create_ctrl(
-            "BUTTON",
-            "快捷控制中心",
-            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-            336,
-            302,
-            145,
-            22,
-            IDC_FLYOUT_CONTROL,
-            false,
-        );
-        let flyout_notif = create_ctrl(
-            "BUTTON",
-            "通知中心与日历",
-            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-            32,
-            332,
-            165,
-            22,
-            IDC_FLYOUT_NOTIF,
-            false,
-        );
-        let flyout_input = create_ctrl(
-            "BUTTON",
-            "键盘布局（输入法切换）",
-            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-            204,
-            332,
-            210,
-            22,
-            IDC_FLYOUT_INPUT,
-            false,
-        );
         let _ = create_ctrl(
             "STATIC",
-            "面板浓度：",
+            "编辑面板：",
             base | SS_LEFT_BITS,
             32,
-            366,
+            280,
             80,
             22,
             0,
             false,
         );
-        let flyout_slider = create_ctrl(
+        let flyout_combo = create_ctrl(
+            "COMBOBOX",
+            "",
+            base | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+            116,
+            276,
+            220,
+            180,
+            IDC_FLYOUT_COMBO,
+            false,
+        );
+        for kind in FlyoutKind::ALL {
+            let w = to_wide_null(kind.display_name());
+            unsafe {
+                SendMessageW(
+                    flyout_combo,
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(w.as_ptr() as isize),
+                );
+            }
+        }
+        let flyout_enable = create_ctrl(
+            "BUTTON",
+            "启用此面板美化",
+            base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            352,
+            278,
+            144,
+            22,
+            IDC_FLYOUT_ENABLE,
+            false,
+        );
+
+        let _ = create_ctrl(
+            "STATIC",
+            "面板样式：",
+            base | SS_LEFT_BITS,
+            32,
+            314,
+            80,
+            22,
+            0,
+            false,
+        );
+        let flyout_style_combo = create_ctrl(
+            "COMBOBOX",
+            "",
+            base | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+            116,
+            310,
+            220,
+            160,
+            IDC_FLYOUT_STYLE_COMBO,
+            false,
+        );
+        for st in TaskbarStyle::ALL {
+            let w = to_wide_null(st.display_name());
+            unsafe {
+                SendMessageW(
+                    flyout_style_combo,
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(w.as_ptr() as isize),
+                );
+            }
+        }
+        let _ = create_ctrl(
+            "BUTTON",
+            "同步到全部面板",
+            base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            352,
+            308,
+            140,
+            28,
+            IDC_FLYOUT_APPLY_ALL,
+            false,
+        );
+
+        let _ = create_ctrl(
+            "STATIC",
+            "混合颜色：",
+            base | SS_LEFT_BITS,
+            32,
+            350,
+            80,
+            22,
+            0,
+            false,
+        );
+        let flyout_color_preview = create_ctrl(
+            "STATIC",
+            "",
+            base | SS_SUNKEN_BITS,
+            116,
+            347,
+            48,
+            24,
+            IDC_FLYOUT_COLOR_PREVIEW,
+            false,
+        );
+        let flyout_color_hex = create_ctrl(
+            "STATIC",
+            "#E6E6E6",
+            base | SS_LEFT_BITS,
+            174,
+            350,
+            82,
+            22,
+            IDC_FLYOUT_COLOR_HEX,
+            false,
+        );
+        let flyout_color_btn = create_ctrl(
+            "BUTTON",
+            "选择颜色...",
+            base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            262,
+            345,
+            96,
+            28,
+            IDC_FLYOUT_COLOR_BTN,
+            false,
+        );
+
+        let _ = create_ctrl(
+            "STATIC",
+            "不透明度：",
+            base | SS_LEFT_BITS,
+            32,
+            386,
+            80,
+            22,
+            0,
+            false,
+        );
+        let flyout_alpha_slider = create_ctrl(
             "msctls_trackbar32",
             "",
             base | WS_TABSTOP.0 | TBS_HORZ | TBS_AUTOTICKS,
             112,
-            360,
+            381,
             270,
             28,
-            IDC_FLYOUT_SLIDER,
+            IDC_FLYOUT_ALPHA_SLIDER,
             false,
         );
-        let flyout_val = create_ctrl(
+        let flyout_alpha_val = create_ctrl(
             "STATIC",
             "45 (18%)",
             base | SS_LEFT_BITS,
             392,
-            366,
+            386,
             100,
             22,
-            IDC_FLYOUT_VAL,
+            IDC_FLYOUT_ALPHA_VAL,
+            false,
+        );
+
+        let _ = create_ctrl(
+            "STATIC",
+            "模糊强度：",
+            base | SS_LEFT_BITS,
+            32,
+            422,
+            80,
+            22,
+            0,
+            false,
+        );
+        let flyout_blur_slider = create_ctrl(
+            "msctls_trackbar32",
+            "",
+            base | WS_TABSTOP.0 | TBS_HORZ | TBS_AUTOTICKS,
+            112,
+            417,
+            270,
+            28,
+            IDC_FLYOUT_BLUR_SLIDER,
+            false,
+        );
+        let flyout_blur_val = create_ctrl(
+            "STATIC",
+            "20 px",
+            base | SS_LEFT_BITS,
+            392,
+            422,
+            100,
+            22,
+            IDC_FLYOUT_BLUR_VAL,
             false,
         );
 
@@ -1303,9 +1445,9 @@ impl AppRuntime {
             " 常规与交互动效 ",
             base | BS_GROUPBOX as u32,
             16,
-            412,
+            468,
             492,
-            96,
+            90,
             0,
             true,
         );
@@ -1314,7 +1456,7 @@ impl AppRuntime {
             "鼠标悬停图标弹跳动画",
             base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
             32,
-            438,
+            494,
             195,
             22,
             IDC_BOUNCE_ENABLE,
@@ -1325,7 +1467,7 @@ impl AppRuntime {
             "弹跳高度：",
             base | SS_LEFT_BITS,
             234,
-            440,
+            496,
             72,
             22,
             0,
@@ -1336,7 +1478,7 @@ impl AppRuntime {
             "",
             base | WS_TABSTOP.0 | TBS_HORZ | TBS_AUTOTICKS,
             306,
-            434,
+            490,
             132,
             28,
             IDC_BOUNCE_SLIDER,
@@ -1347,7 +1489,7 @@ impl AppRuntime {
             "8 px",
             base | SS_LEFT_BITS,
             444,
-            440,
+            496,
             52,
             22,
             IDC_BOUNCE_VAL,
@@ -1359,7 +1501,7 @@ impl AppRuntime {
             "启用动态场景自动切换",
             base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
             32,
-            474,
+            526,
             210,
             22,
             IDC_DYNAMIC_ENABLE,
@@ -1370,7 +1512,7 @@ impl AppRuntime {
             "随 Windows 开机自动启动",
             base | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
             258,
-            474,
+            526,
             220,
             22,
             IDC_AUTOSTART_ENABLE,
@@ -1383,7 +1525,7 @@ impl AppRuntime {
             "保存配置",
             base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
             16,
-            520,
+            570,
             82,
             32,
             IDC_BTN_SAVE,
@@ -1394,7 +1536,7 @@ impl AppRuntime {
             "恢复默认",
             base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
             106,
-            520,
+            570,
             82,
             32,
             IDC_BTN_RESET,
@@ -1405,7 +1547,7 @@ impl AppRuntime {
             "清理冲突",
             base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
             196,
-            520,
+            570,
             92,
             32,
             IDC_BTN_CLEAN_CONFLICT,
@@ -1416,7 +1558,7 @@ impl AppRuntime {
             "重连 TAP",
             base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
             296,
-            520,
+            570,
             102,
             32,
             IDC_BTN_RECONNECT_TAP,
@@ -1427,7 +1569,7 @@ impl AppRuntime {
             "隐藏托盘",
             base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
             406,
-            520,
+            570,
             102,
             32,
             IDC_BTN_HIDE,
@@ -1442,16 +1584,22 @@ impl AppRuntime {
                 LPARAM((255 << 16) as isize),
             );
             SendMessageW(
+                flyout_alpha_slider,
+                TBM_SETRANGE,
+                WPARAM(1),
+                LPARAM((255 << 16) as isize),
+            );
+            SendMessageW(
+                flyout_blur_slider,
+                TBM_SETRANGE,
+                WPARAM(1),
+                LPARAM(((40 << 16) | 4) as isize),
+            );
+            SendMessageW(
                 bounce_slider,
                 TBM_SETRANGE,
                 WPARAM(1),
                 LPARAM(((16 << 16) | 3) as isize),
-            );
-            SendMessageW(
-                flyout_slider,
-                TBM_SETRANGE,
-                WPARAM(1),
-                LPARAM((220 << 16) as isize),
             );
         }
 
@@ -1460,12 +1608,19 @@ impl AppRuntime {
         SWATCH_HWND_RAW.store(color_preview.0 as isize, Ordering::Release);
         SWATCH_BRUSH_RAW.store(swatch_brush.0 as isize, Ordering::Release);
 
+        let init_fly_color = COLORREF(self.config.flyouts.overflow.to_colorref());
+        let flyout_swatch_brush = unsafe { CreateSolidBrush(init_fly_color) };
+        FLYOUT_SWATCH_HWND_RAW.store(flyout_color_preview.0 as isize, Ordering::Release);
+        FLYOUT_SWATCH_BRUSH_RAW.store(flyout_swatch_brush.0 as isize, Ordering::Release);
+
         let ctrls = SettingsControls {
             hwnd,
             font_normal,
             font_bold,
             swatch_brush,
+            flyout_swatch_brush,
             selected_scene: SceneKind::Desktop,
+            selected_flyout: FlyoutKind::Overflow,
             custom_colors: [COLORREF(0x0020_2020); 16],
             status_label,
             scene_combo,
@@ -1477,18 +1632,21 @@ impl AppRuntime {
             alpha_slider,
             alpha_val,
             show_line,
+            flyout_combo,
+            flyout_enable,
+            flyout_style_combo,
+            flyout_color_btn,
+            flyout_color_preview,
+            flyout_color_hex,
+            flyout_alpha_slider,
+            flyout_alpha_val,
+            flyout_blur_slider,
+            flyout_blur_val,
             dynamic_enable,
             autostart_enable,
             bounce_enable,
             bounce_slider,
             bounce_val,
-            flyout_overflow,
-            flyout_start,
-            flyout_control,
-            flyout_notif,
-            flyout_input,
-            flyout_slider,
-            flyout_val,
             syncing_ui: false,
         };
 
@@ -1599,26 +1757,82 @@ impl AppRuntime {
                 cfg.icon_bounce_enabled,
             );
 
-            let set_chk = |h: HWND, on: bool| {
-                SendMessageW(
-                    h,
-                    BM_SETCHECK,
-                    WPARAM(if on { BST_CHECKED } else { BST_UNCHECKED }),
-                    LPARAM(0),
-                );
-            };
-            set_chk(ui.flyout_overflow, cfg.flyout_overflow_enabled);
-            set_chk(ui.flyout_start, cfg.flyout_start_menu_enabled);
-            set_chk(ui.flyout_control, cfg.flyout_control_center_enabled);
-            set_chk(ui.flyout_notif, cfg.flyout_notifications_enabled);
-            set_chk(ui.flyout_input, cfg.flyout_input_switcher_enabled);
-            let fo = cfg.flyout_tint_opacity.min(220);
-            SendMessageW(ui.flyout_slider, TBM_SETPOS, WPARAM(1), LPARAM(fo as isize));
-            let fpct = ((fo as f32 / 255.0) * 100.0).round() as u32;
-            set_text(ui.flyout_val, &format!("{fo} ({fpct}%)"));
+            // 分组 2：同步当前选中系统面板的独立外观配置
+            let fly_rule = cfg.flyouts.get(ui.selected_flyout);
+            SendMessageW(
+                ui.flyout_combo,
+                CB_SETCURSEL,
+                WPARAM(ui.selected_flyout.to_index()),
+                LPARAM(0),
+            );
+            SendMessageW(
+                ui.flyout_enable,
+                BM_SETCHECK,
+                WPARAM(if fly_rule.enabled {
+                    BST_CHECKED
+                } else {
+                    BST_UNCHECKED
+                }),
+                LPARAM(0),
+            );
+            SendMessageW(
+                ui.flyout_style_combo,
+                CB_SETCURSEL,
+                WPARAM(fly_rule.style.to_index()),
+                LPARAM(0),
+            );
+
+            let new_fly_brush = CreateSolidBrush(COLORREF(fly_rule.to_colorref()));
+            FLYOUT_SWATCH_BRUSH_RAW.store(new_fly_brush.0 as isize, Ordering::Release);
+            if !ui.flyout_swatch_brush.is_invalid() {
+                let _ = DeleteObject(ui.flyout_swatch_brush);
+            }
+            ui.flyout_swatch_brush = new_fly_brush;
+            let _ = InvalidateRect(ui.flyout_color_preview, None, true);
+            set_text(
+                ui.flyout_color_hex,
+                &format!(
+                    "#{:02X}{:02X}{:02X}",
+                    fly_rule.red(),
+                    fly_rule.green(),
+                    fly_rule.blue()
+                ),
+            );
+
+            let fly_alpha = fly_rule.alpha() as isize;
+            SendMessageW(
+                ui.flyout_alpha_slider,
+                TBM_SETPOS,
+                WPARAM(1),
+                LPARAM(fly_alpha),
+            );
+            let fpct = ((fly_alpha as f32 / 255.0) * 100.0).round() as u32;
+            set_text(ui.flyout_alpha_val, &format!("{fly_alpha} ({fpct}%)"));
+
+            let fly_blur = fly_rule.blur_radius.clamp(4, 40) as isize;
+            SendMessageW(
+                ui.flyout_blur_slider,
+                TBM_SETPOS,
+                WPARAM(1),
+                LPARAM(fly_blur),
+            );
+            set_text(ui.flyout_blur_val, &format!("{fly_blur} px"));
+
+            let fly_uses_color =
+                matches!(fly_rule.style, TaskbarStyle::Acrylic | TaskbarStyle::Opaque);
+            let fly_uses_blur =
+                matches!(fly_rule.style, TaskbarStyle::Blur | TaskbarStyle::Acrylic);
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
-                ui.flyout_slider,
-                cfg.flyout_mask() != 0,
+                ui.flyout_color_btn,
+                fly_uses_color,
+            );
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.flyout_alpha_slider,
+                fly_uses_color,
+            );
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.flyout_blur_slider,
+                fly_uses_blur,
             );
 
             SendMessageW(
@@ -1642,7 +1856,11 @@ impl AppRuntime {
         ui.syncing_ui = false;
     }
 
-    fn pull_controls_to_config(&mut self, style_just_changed: bool) {
+    fn pull_controls_to_config(
+        &mut self,
+        taskbar_style_just_changed: bool,
+        flyout_style_just_changed: bool,
+    ) {
         let Some(ref ui) = self.settings else {
             return;
         };
@@ -1652,80 +1870,100 @@ impl AppRuntime {
 
         let scene = ui.selected_scene;
         let (_, mut app) = self.config.scene_appearance(scene);
+        let fly_kind = ui.selected_flyout;
+        let mut fly_rule = self.config.flyouts.get(fly_kind);
 
         unsafe {
-            let scene_en = SendMessageW(ui.scene_enable, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
-                as usize
-                == BST_CHECKED;
+            let is_chk = |h: HWND| {
+                SendMessageW(h, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED
+            };
+
+            let scene_en = is_chk(ui.scene_enable);
             let style_idx = SendMessageW(ui.style_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
             if style_idx >= 0 {
                 app.style = TaskbarStyle::from_index(style_idx as usize);
             }
-            app.show_line = SendMessageW(ui.show_line, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
-                as usize
-                == BST_CHECKED;
+            app.show_line = is_chk(ui.show_line);
 
             let alpha = SendMessageW(ui.alpha_slider, TBM_GETPOS, WPARAM(0), LPARAM(0))
                 .0
                 .clamp(0, 255) as u8;
             app.set_alpha(alpha);
 
-            if style_just_changed {
+            if taskbar_style_just_changed {
                 Self::ensure_sensible_color_for_style(&mut app);
             }
 
             let shown_alpha = app.alpha();
             let pct = ((shown_alpha as f32 / 255.0) * 100.0).round() as u32;
             set_text(ui.alpha_val, &format!("{shown_alpha} ({pct}%)"));
-
             self.config.set_scene_appearance(scene, scene_en, app);
 
-            self.config.icon_bounce_enabled =
-                SendMessageW(ui.bounce_enable, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize
-                    == BST_CHECKED;
+            // 分组 2：系统面板独立外观配置
+            fly_rule.enabled = is_chk(ui.flyout_enable);
+            let fly_style_idx =
+                SendMessageW(ui.flyout_style_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+            if fly_style_idx >= 0 {
+                fly_rule.style = TaskbarStyle::from_index(fly_style_idx as usize);
+            }
+            let fly_alpha = SendMessageW(ui.flyout_alpha_slider, TBM_GETPOS, WPARAM(0), LPARAM(0))
+                .0
+                .clamp(0, 255) as u8;
+            fly_rule.set_alpha(fly_alpha);
+            let fly_blur = SendMessageW(ui.flyout_blur_slider, TBM_GETPOS, WPARAM(0), LPARAM(0))
+                .0
+                .clamp(4, 40) as u8;
+            fly_rule.blur_radius = fly_blur;
+
+            if flyout_style_just_changed {
+                Self::ensure_sensible_flyout_color(&mut fly_rule);
+            }
+
+            let shown_fly_alpha = fly_rule.alpha();
+            let fpct = ((shown_fly_alpha as f32 / 255.0) * 100.0).round() as u32;
+            set_text(
+                ui.flyout_alpha_val,
+                &format!("{shown_fly_alpha} ({fpct}%)"),
+            );
+            set_text(ui.flyout_blur_val, &format!("{} px", fly_rule.blur_radius));
+            *self.config.flyouts.get_mut(fly_kind) = fly_rule;
+
+            let fly_uses_color =
+                matches!(fly_rule.style, TaskbarStyle::Acrylic | TaskbarStyle::Opaque);
+            let fly_uses_blur =
+                matches!(fly_rule.style, TaskbarStyle::Blur | TaskbarStyle::Acrylic);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.flyout_color_btn,
+                fly_uses_color,
+            );
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.flyout_alpha_slider,
+                fly_uses_color,
+            );
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                ui.flyout_blur_slider,
+                fly_uses_blur,
+            );
+
+            // 分组 3：常规与动效
+            self.config.icon_bounce_enabled = is_chk(ui.bounce_enable);
             let bh = SendMessageW(ui.bounce_slider, TBM_GETPOS, WPARAM(0), LPARAM(0))
                 .0
                 .clamp(3, 16) as i32;
             self.config.icon_bounce_height = bh;
             set_text(ui.bounce_val, &format!("{bh} px"));
-
-            let is_chk = |h: HWND| {
-                SendMessageW(h, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED
-            };
-            self.config.flyout_overflow_enabled = is_chk(ui.flyout_overflow);
-            self.config.flyout_start_menu_enabled = is_chk(ui.flyout_start);
-            self.config.flyout_control_center_enabled = is_chk(ui.flyout_control);
-            self.config.flyout_notifications_enabled = is_chk(ui.flyout_notif);
-            self.config.flyout_input_switcher_enabled = is_chk(ui.flyout_input);
-            let fo = SendMessageW(ui.flyout_slider, TBM_GETPOS, WPARAM(0), LPARAM(0))
-                .0
-                .clamp(0, 220) as u8;
-            self.config.flyout_tint_opacity = fo;
-            let fpct = ((fo as f32 / 255.0) * 100.0).round() as u32;
-            set_text(ui.flyout_val, &format!("{fo} ({fpct}%)"));
-
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                 ui.bounce_slider,
                 self.config.icon_bounce_enabled,
-            );
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
-                ui.flyout_slider,
-                self.config.flyout_mask() != 0,
             );
 
             self.config.dynamic_rules_enabled = is_chk(ui.dynamic_enable);
         }
 
         self.save_config();
-        if self.is_win11 {
-            write_flyout_state_file(
-                self.config.flyout_mask(),
-                self.config.flyout_tint_opacity,
-                false,
-            );
-        }
+        self.write_flyout_snapshot(false);
         self.apply_taskbar_tick();
-        if style_just_changed {
+        if taskbar_style_just_changed || flyout_style_just_changed {
             self.refresh_settings_ui();
         }
     }
@@ -1752,6 +1990,44 @@ impl AppRuntime {
         }
         self.config.set_scene_appearance(scene, enabled, app);
         self.save_config();
+        self.apply_taskbar_tick();
+        self.refresh_settings_ui();
+    }
+
+    fn prepare_flyout_color_picker(&self) -> Option<(HWND, FlyoutKind, u32, [COLORREF; 16])> {
+        let ui = self.settings.as_ref()?;
+        let rule = self.config.flyouts.get(ui.selected_flyout);
+        Some((
+            ui.hwnd,
+            ui.selected_flyout,
+            rule.to_colorref(),
+            ui.custom_colors,
+        ))
+    }
+
+    fn apply_picked_flyout_color(
+        &mut self,
+        kind: FlyoutKind,
+        colorref: u32,
+        cust: [COLORREF; 16],
+    ) {
+        if let Some(ref mut ui) = self.settings {
+            ui.custom_colors = cust;
+        }
+        let mut rule = self.config.flyouts.get(kind);
+        rule.set_rgb_from_colorref(colorref);
+        if rule.alpha() == 0
+            && matches!(rule.style, TaskbarStyle::Acrylic | TaskbarStyle::Opaque)
+        {
+            rule.set_alpha(if rule.style == TaskbarStyle::Opaque {
+                210
+            } else {
+                80
+            });
+        }
+        *self.config.flyouts.get_mut(kind) = rule;
+        self.save_config();
+        self.write_flyout_snapshot(false);
         self.apply_taskbar_tick();
         self.refresh_settings_ui();
     }
@@ -1787,7 +2063,9 @@ fn process_exe_name_by_pid(pid: u32) -> Option<String> {
 
 fn default_theme_aware_config() -> AppConfig {
     let mut cfg = AppConfig::default();
-    if is_system_light_theme() {
+    let light = is_system_light_theme();
+    cfg.flyouts = FlyoutConfigs::default_for_theme(light);
+    if light {
         let light_acrylic = Appearance {
             style: TaskbarStyle::Acrylic,
             color: 0x66_F3_F3_F3,
@@ -1803,11 +2081,7 @@ fn default_theme_aware_config() -> AppConfig {
 fn reapply_after_conflict_clean() {
     with_app(|app| {
         if app.is_win11 {
-            write_flyout_state_file(
-                app.config.flyout_mask(),
-                app.config.flyout_tint_opacity,
-                false,
-            );
+            app.write_flyout_snapshot(false);
             trigger_win11_tap_injection(app.channel.clone(), true);
         }
         app.force_reapply_ticks = 6;
@@ -1946,11 +2220,7 @@ unsafe extern "system" fn host_wnd_proc(
         if msg == app.wm_taskbar_created && app.wm_taskbar_created != 0 {
             app.add_tray_icon();
             if app.is_win11 {
-                write_flyout_state_file(
-                    app.config.flyout_mask(),
-                    app.config.flyout_tint_opacity,
-                    false,
-                );
+                app.write_flyout_snapshot(false);
                 trigger_win11_tap_injection(app.channel.clone(), true);
                 SetTimer(app.host_hwnd, TIMER_TAP_RETRY, 2000, None);
             }
@@ -2024,11 +2294,7 @@ unsafe extern "system" fn host_wnd_proc(
                 TIMER_TAP_RETRY => {
                     with_app(|app| {
                         if app.is_win11 {
-                            write_flyout_state_file(
-                                app.config.flyout_mask(),
-                                app.config.flyout_tint_opacity,
-                                false,
-                            );
+                            app.write_flyout_snapshot(false);
                             trigger_win11_tap_injection(app.channel.clone(), false);
                         }
                     });
@@ -2045,7 +2311,7 @@ unsafe extern "system" fn host_wnd_proc(
         WM_SCAN_ENDPOINTS => {
             let ime_hwnd_raw = wparam.0 as isize;
             with_app(|app| {
-                if app.is_win11 && app.config.flyout_input_switcher_enabled {
+                if app.is_win11 && app.config.flyouts.input_switcher.is_active() {
                     trigger_input_switcher_fast_scan(app.channel.clone(), ime_hwnd_raw);
                 }
             });
@@ -2060,14 +2326,14 @@ unsafe extern "system" fn host_wnd_proc(
                     if let Some(exe) = process_exe_name_by_pid(pid) {
                         let should_attach = match exe.as_str() {
                             "shellexperiencehost.exe" => {
-                                app.config.flyout_notifications_enabled
-                                    || app.config.flyout_control_center_enabled
+                                app.config.flyouts.notifications.is_active()
+                                    || app.config.flyouts.control_center.is_active()
                             }
-                            "shellhost.exe" => app.config.flyout_control_center_enabled,
+                            "shellhost.exe" => app.config.flyouts.control_center.is_active(),
                             "startmenuexperiencehost.exe" | "searchhost.exe" => {
-                                app.config.flyout_start_menu_enabled
+                                app.config.flyouts.start_menu.is_active()
                             }
-                            "textinputhost.exe" => app.config.flyout_input_switcher_enabled,
+                            "textinputhost.exe" => app.config.flyouts.input_switcher.is_active(),
                             _ => false,
                         };
                         if should_attach {
@@ -2111,10 +2377,16 @@ unsafe extern "system" fn settings_wnd_proc(
                 let _ = HDC(wparam.0 as *mut _);
                 return LRESULT(swatch_brush);
             }
+            let fly_hwnd = FLYOUT_SWATCH_HWND_RAW.load(Ordering::Acquire);
+            let fly_brush = FLYOUT_SWATCH_BRUSH_RAW.load(Ordering::Acquire);
+            if fly_hwnd != 0 && fly_brush != 0 && lparam.0 == fly_hwnd {
+                let _ = HDC(wparam.0 as *mut _);
+                return LRESULT(fly_brush);
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_HSCROLL => {
-            with_app(|app| app.pull_controls_to_config(false));
+            with_app(|app| app.pull_controls_to_config(false, false));
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -2132,18 +2404,47 @@ unsafe extern "system" fn settings_wnd_proc(
                     app.refresh_settings_ui();
                 }
                 IDC_STYLE_COMBO if code == CBN_SELCHANGE => {
-                    app.pull_controls_to_config(true);
+                    app.pull_controls_to_config(true, false);
+                }
+                IDC_FLYOUT_COMBO if code == CBN_SELCHANGE => {
+                    if let Some(ref mut ui) = app.settings {
+                        let idx =
+                            SendMessageW(ui.flyout_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                        if idx >= 0 {
+                            ui.selected_flyout = FlyoutKind::from_index(idx as usize);
+                        }
+                    }
+                    app.refresh_settings_ui();
+                }
+                IDC_FLYOUT_STYLE_COMBO if code == CBN_SELCHANGE => {
+                    app.pull_controls_to_config(false, true);
+                }
+                IDC_FLYOUT_APPLY_ALL => {
+                    app.pull_controls_to_config(false, false);
+                    if let Some(kind) = app.settings.as_ref().map(|u| u.selected_flyout) {
+                        let tpl = app.config.flyouts.get(kind);
+                        app.config.flyouts.apply_style_to_all(tpl);
+                        app.save_config();
+                        app.write_flyout_snapshot(false);
+                        app.apply_taskbar_tick();
+                        app.refresh_settings_ui();
+                        if let Some(ref ui) = app.settings {
+                            set_text(
+                                ui.status_label,
+                                &format!(
+                                    "已将「{}」的外观同步至全部 5 个系统面板",
+                                    kind.display_name()
+                                ),
+                            );
+                        }
+                    }
                 }
                 IDC_SCENE_ENABLE
                 | IDC_SHOW_LINE
+                | IDC_FLYOUT_ENABLE
                 | IDC_DYNAMIC_ENABLE
-                | IDC_BOUNCE_ENABLE
-                | IDC_FLYOUT_OVERFLOW
-                | IDC_FLYOUT_START
-                | IDC_FLYOUT_CONTROL
-                | IDC_FLYOUT_NOTIF
-                | IDC_FLYOUT_INPUT => {
-                    app.pull_controls_to_config(false);
+                | IDC_BOUNCE_ENABLE => {
+                    app.pull_controls_to_config(false, false);
                 }
                 IDC_AUTOSTART_ENABLE => {
                     if let Some(ref ui) = app.settings {
@@ -2154,9 +2455,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         autostart::set_enabled(checked);
                     }
                 }
-                IDC_COLOR_BTN => {}
+                IDC_COLOR_BTN | IDC_FLYOUT_COLOR_BTN => {}
                 IDC_BTN_SAVE => {
-                    app.pull_controls_to_config(false);
+                    app.pull_controls_to_config(false, false);
                     app.save_config();
                     if let Some(ref ui) = app.settings {
                         set_text(
@@ -2168,22 +2469,12 @@ unsafe extern "system" fn settings_wnd_proc(
                 IDC_BTN_RESET => {
                     app.config = default_theme_aware_config();
                     app.save_config();
-                    if app.is_win11 {
-                        write_flyout_state_file(
-                            app.config.flyout_mask(),
-                            app.config.flyout_tint_opacity,
-                            false,
-                        );
-                    }
+                    app.write_flyout_snapshot(false);
                     app.apply_taskbar_tick();
                     app.refresh_settings_ui();
                 }
                 IDC_BTN_RECONNECT_TAP => {
-                    write_flyout_state_file(
-                        app.config.flyout_mask(),
-                        app.config.flyout_tint_opacity,
-                        false,
-                    );
+                    app.write_flyout_snapshot(false);
                     trigger_win11_tap_injection(app.channel.clone(), true);
                     app.force_reapply_ticks = 6;
                     app.apply_taskbar_tick();
@@ -2217,6 +2508,24 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
             }
+
+            if id == IDC_FLYOUT_COLOR_BTN {
+                if let Some((owner, kind, rgb, mut cust)) =
+                    with_app(|app| app.prepare_flyout_color_picker()).flatten()
+                {
+                    let mut cc = CHOOSECOLORW {
+                        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+                        hwndOwner: owner,
+                        rgbResult: COLORREF(rgb),
+                        lpCustColors: cust.as_mut_ptr(),
+                        Flags: CC_RGBINIT | CC_FULLOPEN,
+                        ..Default::default()
+                    };
+                    if ChooseColorW(&mut cc).as_bool() {
+                        with_app(|app| app.apply_picked_flyout_color(kind, cc.rgbResult.0, cust));
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -2239,11 +2548,14 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = KillTimer(hwnd, TIMER_STATUS_UI);
             SWATCH_HWND_RAW.store(0, Ordering::Release);
             SWATCH_BRUSH_RAW.store(0, Ordering::Release);
+            FLYOUT_SWATCH_HWND_RAW.store(0, Ordering::Release);
+            FLYOUT_SWATCH_BRUSH_RAW.store(0, Ordering::Release);
             with_app(|app| {
                 if let Some(ui) = app.settings.take() {
                     let _ = DeleteObject(ui.font_normal);
                     let _ = DeleteObject(ui.font_bold);
                     let _ = DeleteObject(ui.swatch_brush);
+                    let _ = DeleteObject(ui.flyout_swatch_brush);
                 }
             });
             LRESULT(0)

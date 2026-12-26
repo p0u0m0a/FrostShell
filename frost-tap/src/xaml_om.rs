@@ -476,6 +476,39 @@ impl AnyAcrylicBrush {
         }
     }
 
+    pub fn get_tint_color(&self) -> WinRtColor {
+        let mut c = WinRtColor {
+            a: 255,
+            r: 230,
+            g: 230,
+            b: 230,
+        };
+        unsafe {
+            match self {
+                Self::Uwp(b) => {
+                    let _ = b.get_TintColor(&mut c);
+                }
+                Self::WinUI2(b) => {
+                    let _ = b.get_TintColor(&mut c);
+                }
+            }
+        }
+        c
+    }
+
+    pub fn put_tint_color(&self, c: WinRtColor) {
+        unsafe {
+            match self {
+                Self::Uwp(b) => {
+                    let _ = b.put_TintColor(c);
+                }
+                Self::WinUI2(b) => {
+                    let _ = b.put_TintColor(c);
+                }
+            }
+        }
+    }
+
     pub fn get_always_use_fallback(&self) -> bool {
         let mut v = false;
         unsafe {
