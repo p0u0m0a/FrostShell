@@ -182,8 +182,8 @@ struct CachedBrushes {
     acrylic: Option<IAcrylicBrush>,
     solid: Option<ISolidColorBrush>,
     transparent: Option<ISolidColorBrush>,
-    glass_sheen: Option<XamlBlurBrushHandle>,
-    glass_rim: Option<ISolidColorBrush>,
+    liquid_glass: Option<XamlBlurBrushHandle>,
+    glass_rim: Option<XamlBlurBrushHandle>,
 }
 
 unsafe impl Send for TrackedElement {}
@@ -208,22 +208,20 @@ impl TrackedElement {
 
         if self.is_border {
             if desired.bg_mode == XAML_BG_LIQUID_GLASS {
-                // 液态玻璃模式：为任务栏顶部边缘赋予晶莹剔透的白色镜面高光线
+                // 液态玻璃模式：为任务栏顶部边缘赋予带双高光点的晶透液态灯丝
                 if let Some(ref shape) = self.shape {
+                    let mode = BlurBrushMode::GlassRim {
+                        light_surface: true,
+                        horizontal: true,
+                    };
                     let rim_opt = {
                         let mut cache = self.brushes.lock().unwrap();
-                        if cache.glass_rim.is_none() {
-                            cache.glass_rim = create_solid_color_brush(WinRtColor {
-                                a: 185,
-                                r: 255,
-                                g: 255,
-                                b: 255,
-                            });
+                        if let Some(ref handle) = cache.glass_rim {
+                            handle.update(mode);
+                        } else {
+                            cache.glass_rim = XamlBlurBrushHandle::create(&self.ui_elem, mode);
                         }
-                        cache
-                            .glass_rim
-                            .as_ref()
-                            .and_then(|s| s.cast::<IBrush>().ok())
+                        cache.glass_rim.as_ref().map(|h| h.brush().clone())
                     };
                     if let Some(brush) = rim_opt {
                         unsafe {
@@ -304,19 +302,21 @@ impl TrackedElement {
                 self.set_opacity(0.0);
             }
             XAML_BG_LIQUID_GLASS => {
-                // 液态玻璃：底层 WCA 渲染稳固背景模糊，XAML 表层叠加顶部镜面高光反射渐变层
+                // 苹果风液态玻璃：直通 HostBackdrop 晶透折射模糊 + 1.85x 饱和度增强 + 曲面高光反射层
                 if let Some(ref shape) = self.shape {
-                    let mode = BlurBrushMode::GlassSheen {
+                    let mode = BlurBrushMode::LiquidGlass {
+                        blur_amount: 18.0,
                         tint: WinRtColor::from_argb(desired.tint_argb),
+                        use_host_backdrop: true,
                     };
                     let brush_opt = {
                         let mut cache = self.brushes.lock().unwrap();
-                        if let Some(ref handle) = cache.glass_sheen {
+                        if let Some(ref handle) = cache.liquid_glass {
                             handle.update(mode);
                         } else {
-                            cache.glass_sheen = XamlBlurBrushHandle::create(&self.ui_elem, mode);
+                            cache.liquid_glass = XamlBlurBrushHandle::create(&self.ui_elem, mode);
                         }
-                        cache.glass_sheen.as_ref().map(|h| h.brush().clone())
+                        cache.liquid_glass.as_ref().map(|h| h.brush().clone())
                     };
                     if let Some(brush) = brush_opt {
                         unsafe {
@@ -387,7 +387,7 @@ struct TrackedFlyoutTarget {
     cached_blur: Mutex<Option<XamlBlurBrushHandle>>,
     cached_transparent: Mutex<Option<ISolidColorBrush>>,
     cached_solid: Mutex<Option<ISolidColorBrush>>,
-    cached_rim: Mutex<Option<ISolidColorBrush>>,
+    cached_rim: Mutex<Option<XamlBlurBrushHandle>>,
     applying: AtomicBool,
 }
 
@@ -452,37 +452,32 @@ impl TrackedFlyoutTarget {
             return;
         };
         if enable {
-            // 根据用户底色亮度自适应高光边框浓度（浅底晶透强高光，深底克制柔高光）
+            // 苹果风 1.5px 斜向晶透高光玻璃包边（左上高亮白光 → 中段通透 → 右下角冰蓝折射回光）
             let r = ((tint_argb >> 16) & 0xFF) as u32;
             let g = ((tint_argb >> 8) & 0xFF) as u32;
             let b = (tint_argb & 0xFF) as u32;
             let luma = (r * 3 + g * 6 + b) / 10;
-            let rim_alpha = if luma >= 128 { 172 } else { 105 };
-            let rim_color = WinRtColor {
-                a: rim_alpha,
-                r: 255,
-                g: 255,
-                b: 255,
+            let mode = BlurBrushMode::GlassRim {
+                light_surface: luma >= 120,
+                horizontal: false,
             };
             let brush_opt = {
                 let mut cache = self.cached_rim.lock().unwrap();
-                if let Some(ref s) = *cache {
-                    unsafe {
-                        let _ = s.put_Color(rim_color);
-                    }
+                if let Some(ref handle) = *cache {
+                    handle.update(mode);
                 } else {
-                    *cache = create_solid_color_brush(rim_color);
+                    *cache = XamlBlurBrushHandle::create(&self.ui_elem, mode);
                 }
-                cache.as_ref().and_then(|s| s.cast::<IBrush>().ok())
+                cache.as_ref().map(|h| h.brush().clone())
             };
             if let Some(b) = brush_opt {
                 unsafe {
                     let _ = border.put_BorderBrush(b.as_raw());
                     let _ = border.put_BorderThickness(Thickness {
-                        left: 1.0,
-                        top: 1.0,
-                        right: 1.0,
-                        bottom: 1.0,
+                        left: 1.5,
+                        top: 1.5,
+                        right: 1.5,
+                        bottom: 1.5,
                     });
                 }
                 self.border_modified.store(true, Ordering::Release);
@@ -581,6 +576,7 @@ impl TrackedFlyoutTarget {
                         let mode = BlurBrushMode::LiquidGlass {
                             blur_amount: spec.blur_radius(),
                             tint: WinRtColor::from_argb(spec.argb),
+                            use_host_backdrop: false,
                         };
                         let brush_opt = {
                             let mut cache = self.cached_blur.lock().unwrap();

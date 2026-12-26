@@ -1162,7 +1162,7 @@ fn draw_all(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<HitRegion
         39,
         112,
         16,
-        "霜壳 · v1.4.0",
+        "霜壳 · v1.4.1",
         t.text_secondary,
         FontKind::Small,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,

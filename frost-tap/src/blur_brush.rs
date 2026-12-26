@@ -24,6 +24,7 @@ const GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT: u32 = 1;
 
 const CLSID_D2D1_GAUSSIAN_BLUR: GUID = GUID::from_u128(0x1feb6d69_2fe6_4ac9_8c58_1d7f93e7a6a5);
 const CLSID_D2D1_SATURATION: GUID = GUID::from_u128(0x5cb2d9cf_327d_459f_a0ce_40c0b2086bf7);
+const CLSID_D2D1_CONTRAST: GUID = GUID::from_u128(0xb648a78a_0ed5_4f80_a94a_8e825aca6b77);
 const CLSID_D2D1_FLOOD: GUID = GUID::from_u128(0x61c23c20_ae69_4d8e_94cf_50078df638f2);
 const CLSID_D2D1_COMPOSITE: GUID = GUID::from_u128(0x48fc9f51_f6ac_48f1_8b58_3b28ac46f76d);
 
@@ -31,10 +32,15 @@ const CLSID_D2D1_COMPOSITE: GUID = GUID::from_u128(0x48fc9f51_f6ac_48f1_8b58_3b2
 pub enum BlurBrushMode {
     /// 经典磨砂/亚克力：Backdrop → GaussianBlur → Tint Flood
     Frosted { blur_amount: f32, tint: WinRtColor },
-    /// 液态玻璃（Liquid Glass）：Backdrop → 通透高斯折射模糊 → 高饱和度色彩折射 (1.55x) → 晶透底色
-    LiquidGlass { blur_amount: f32, tint: WinRtColor },
-    /// 任务栏液态玻璃表面镜面高光反射层（顶部晶透反光 → 中部清澈 → 底部柔和折射）
-    GlassSheen { tint: WinRtColor },
+    /// 苹果风液态玻璃（Liquid Glass）：
+    /// Backdrop(或 HostBackdrop) → 晶透折射模糊 → 1.85x 高饱和度折射 → 光学对比度增强 → 晶透微色 → 曲面液态高光反射层
+    LiquidGlass {
+        blur_amount: f32,
+        tint: WinRtColor,
+        use_host_backdrop: bool,
+    },
+    /// 液态玻璃立体斜向晶透包边（左上高亮白光 → 中段通透 → 右下角冰蓝折射回光）
+    GlassRim { light_surface: bool, horizontal: bool },
 }
 
 /// Windows.Graphics.Effects.Interop.IGraphicsEffectD2D1Interop
@@ -474,73 +480,473 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
     }
 }
 
-fn build_glass_sheen_brush(compositor: &Compositor, tint: WinRtColor) -> Option<CompositionBrush> {
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct ContrastEffect {
+    name: Mutex<HSTRING>,
+    source: IGraphicsEffectSource,
+    contrast: f32,
+}
+
+impl IGraphicsEffectSource_Impl for ContrastEffect_Impl {}
+
+impl IGraphicsEffect_Impl for ContrastEffect_Impl {
+    fn Name(&self) -> windows::core::Result<HSTRING> {
+        Ok(self.name.lock().unwrap().clone())
+    }
+    fn SetName(&self, name: &HSTRING) -> windows::core::Result<()> {
+        *self.name.lock().unwrap() = name.clone();
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for ContrastEffect_Impl {
+    unsafe fn GetEffectId(&self, id: *mut GUID) -> HRESULT {
+        if id.is_null() {
+            return E_INVALIDARG;
+        }
+        *id = CLSID_D2D1_CONTRAST;
+        S_OK
+    }
+
+    unsafe fn GetNamedPropertyMapping(
+        &self,
+        name: PCWSTR,
+        index: *mut u32,
+        mapping: *mut u32,
+    ) -> HRESULT {
+        if index.is_null() || mapping.is_null() {
+            return E_INVALIDARG;
+        }
+        if pcwstr_eq(name, "Contrast") {
+            *index = 0;
+            *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            S_OK
+        } else {
+            E_INVALIDARG
+        }
+    }
+
+    unsafe fn GetPropertyCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        *count = 1;
+        S_OK
+    }
+
+    unsafe fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT {
+        if value.is_null() {
+            return E_INVALIDARG;
+        }
+        *value = std::ptr::null_mut();
+        match index {
+            0 => pv_to_raw(PropertyValue::CreateSingle(self.contrast), value),
+            _ => E_BOUNDS,
+        }
+    }
+
+    unsafe fn GetSource(&self, index: u32, source: *mut *mut c_void) -> HRESULT {
+        if source.is_null() {
+            return E_INVALIDARG;
+        }
+        *source = std::ptr::null_mut();
+        if index == 0 {
+            *source = self.source.clone().into_raw();
+            S_OK
+        } else {
+            E_BOUNDS
+        }
+    }
+
+    unsafe fn GetSourceCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        *count = 1;
+        S_OK
+    }
+}
+
+/// 苹果风凸面液态玻璃光学反射层：
+/// 极细折射暗边（白底也立体清晰）→ 顶部高亮弯月面镜面反光 → 晶透光学中心 → 底部折射回光 → 玻璃厚度底边
+fn build_liquid_sheen_brush(
+    compositor: &Compositor,
+    tint: WinRtColor,
+    is_taskbar: bool,
+) -> Option<CompositionBrush> {
     let grad = compositor.CreateLinearGradientBrush().ok()?;
     grad.SetMappingMode(CompositionMappingMode::Relative).ok()?;
-    grad.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
-    grad.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 }).ok()?;
+    if is_taskbar {
+        grad.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
+        grad.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 }).ok()?;
+    } else {
+        // 面板采用左上到右下的苹果曲面玻璃高光扫光
+        grad.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
+        grad.SetEndPoint(Vector2 { X: 0.22, Y: 1.0 }).ok()?;
+    }
     let stops = grad.ColorStops().ok()?;
 
-    // 液态玻璃三段光学反射：顶部柔和镜面高光 → 中段清澈透明 → 底部微弱边缘折射
-    let top_r = ((tint.r as u16 + 255) / 2) as u8;
-    let top_g = ((tint.g as u16 + 255) / 2) as u8;
-    let top_b = ((tint.b as u16 + 255) / 2) as u8;
+    let luma = (tint.r as u32 * 3 + tint.g as u32 * 6 + tint.b as u32) / 10;
+    let light_tint = luma >= 120;
 
-    let s0 = compositor
-        .CreateColorGradientStopWithOffsetAndColor(
-            0.0,
-            UiColor {
-                A: 84,
-                R: top_r,
-                G: top_g,
-                B: top_b,
-            },
-        )
-        .ok()?;
-    let s1 = compositor
-        .CreateColorGradientStopWithOffsetAndColor(
-            0.34,
-            UiColor {
-                A: 18,
-                R: 255,
-                G: 255,
-                B: 255,
-            },
-        )
-        .ok()?;
-    let s2 = compositor
-        .CreateColorGradientStopWithOffsetAndColor(
-            0.72,
-            UiColor {
-                A: 6,
-                R: tint.r,
-                G: tint.g,
-                B: tint.b,
-            },
-        )
-        .ok()?;
-    let s3 = compositor
-        .CreateColorGradientStopWithOffsetAndColor(
-            1.0,
-            UiColor {
-                A: 34,
-                R: top_r,
-                G: top_g,
-                B: top_b,
-            },
-        )
-        .ok()?;
-
-    stops.Append(&s0).ok()?;
-    stops.Append(&s1).ok()?;
-    stops.Append(&s2).ok()?;
-    stops.Append(&s3).ok()?;
+    let spec: &[(f32, UiColor)] = if is_taskbar {
+        &[
+            (
+                0.00,
+                UiColor {
+                    A: 46,
+                    R: 20,
+                    G: 36,
+                    B: 62,
+                },
+            ),
+            (
+                0.045,
+                UiColor {
+                    A: if light_tint { 196 } else { 148 },
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                0.19,
+                UiColor {
+                    A: if light_tint { 68 } else { 44 },
+                    R: 248,
+                    G: 253,
+                    B: 255,
+                },
+            ),
+            (
+                0.48,
+                UiColor {
+                    A: 4,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                0.82,
+                UiColor {
+                    A: 24,
+                    R: 218,
+                    G: 240,
+                    B: 255,
+                },
+            ),
+            (
+                0.955,
+                UiColor {
+                    A: if light_tint { 118 } else { 78 },
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                1.00,
+                UiColor {
+                    A: 44,
+                    R: 16,
+                    G: 28,
+                    B: 48,
+                },
+            ),
+        ]
+    } else {
+        &[
+            (
+                0.00,
+                UiColor {
+                    A: if light_tint { 164 } else { 118 },
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                0.045,
+                UiColor {
+                    A: if light_tint { 54 } else { 36 },
+                    R: 245,
+                    G: 252,
+                    B: 255,
+                },
+            ),
+            (
+                0.45,
+                UiColor {
+                    A: 4,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                0.86,
+                UiColor {
+                    A: 22,
+                    R: 215,
+                    G: 240,
+                    B: 255,
+                },
+            ),
+            (
+                0.97,
+                UiColor {
+                    A: if light_tint { 102 } else { 68 },
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                1.00,
+                UiColor {
+                    A: 34,
+                    R: 18,
+                    G: 32,
+                    B: 54,
+                },
+            ),
+        ]
+    };
+    for &(off, col) in spec {
+        let st = compositor
+            .CreateColorGradientStopWithOffsetAndColor(off, col)
+            .ok()?;
+        stops.Append(&st).ok()?;
+    }
     grad.cast::<CompositionBrush>().ok()
+}
+
+/// 液态玻璃立体晶透高光包边（斜向面板边框 / 水平任务栏高光灯丝）
+fn build_glass_rim_brush(
+    compositor: &Compositor,
+    light_surface: bool,
+    horizontal: bool,
+) -> Option<CompositionBrush> {
+    let grad = compositor.CreateLinearGradientBrush().ok()?;
+    grad.SetMappingMode(CompositionMappingMode::Relative).ok()?;
+    if horizontal {
+        grad.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
+        grad.SetEndPoint(Vector2 { X: 1.0, Y: 0.0 }).ok()?;
+    } else {
+        grad.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
+        grad.SetEndPoint(Vector2 { X: 1.0, Y: 1.0 }).ok()?;
+    }
+    let stops = grad.ColorStops().ok()?;
+
+    let spec: &[(f32, UiColor)] = if horizontal {
+        &[
+            (
+                0.0,
+                UiColor {
+                    A: 90,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                0.24,
+                UiColor {
+                    A: 242,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                0.52,
+                UiColor {
+                    A: 165,
+                    R: 222,
+                    G: 244,
+                    B: 255,
+                },
+            ),
+            (
+                0.78,
+                UiColor {
+                    A: 236,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                1.0,
+                UiColor {
+                    A: 90,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+        ]
+    } else if light_surface {
+        &[
+            (
+                0.0,
+                UiColor {
+                    A: 242,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                0.45,
+                UiColor {
+                    A: 64,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                1.0,
+                UiColor {
+                    A: 198,
+                    R: 215,
+                    G: 240,
+                    B: 255,
+                },
+            ),
+        ]
+    } else {
+        &[
+            (
+                0.0,
+                UiColor {
+                    A: 185,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                0.45,
+                UiColor {
+                    A: 42,
+                    R: 220,
+                    G: 238,
+                    B: 255,
+                },
+            ),
+            (
+                1.0,
+                UiColor {
+                    A: 140,
+                    R: 186,
+                    G: 226,
+                    B: 255,
+                },
+            ),
+        ]
+    };
+
+    for &(off, col) in spec {
+        let st = compositor
+            .CreateColorGradientStopWithOffsetAndColor(off, col)
+            .ok()?;
+        stops.Append(&st).ok()?;
+    }
+    grad.cast::<CompositionBrush>().ok()
+}
+
+fn try_build_liquid_glass_graph(
+    compositor: &Compositor,
+    backdrop: &CompositionBrush,
+    sheen: &CompositionBrush,
+    crisp_blur: f32,
+    tint: WinRtColor,
+    with_contrast: bool,
+) -> Option<CompositionBrush> {
+    let src_bg = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop")).ok()?;
+    let src_bg_iface: IGraphicsEffectSource = src_bg.cast().ok()?;
+
+    let blur_eff: IGraphicsEffect = GaussianBlurEffect {
+        name: Mutex::new(HSTRING::from("BlurEffect")),
+        source: src_bg_iface,
+        blur_amount: crisp_blur,
+    }
+    .into();
+    let blur: IGraphicsEffectSource = blur_eff.cast().ok()?;
+
+    let sat_eff: IGraphicsEffect = SaturationEffect {
+        name: Mutex::new(HSTRING::from("SaturationEffect")),
+        source: blur,
+        saturation: 1.95,
+    }
+    .into();
+    let mut stage: IGraphicsEffectSource = sat_eff.cast().ok()?;
+
+    if with_contrast {
+        let con_eff: IGraphicsEffect = ContrastEffect {
+            name: Mutex::new(HSTRING::from("ContrastEffect")),
+            source: stage.clone(),
+            contrast: 0.16,
+        }
+        .into();
+        if let Ok(c_src) = con_eff.cast::<IGraphicsEffectSource>() {
+            stage = c_src;
+        }
+    }
+
+    // 温和的晶透着色（避免像亚克力那样发白糊掉色彩）
+    let crystal_tint = WinRtColor {
+        a: ((tint.a as f32) * 0.56).round().clamp(0.0, 200.0) as u8,
+        r: tint.r,
+        g: tint.g,
+        b: tint.b,
+    };
+    let flood_eff: IGraphicsEffect = FloodEffect {
+        name: Mutex::new(HSTRING::from("FloodEffect")),
+        color: crystal_tint,
+    }
+    .into();
+    let flood: IGraphicsEffectSource = flood_eff.cast().ok()?;
+
+    let tinted_eff: IGraphicsEffect = CompositeEffect {
+        name: Mutex::new(HSTRING::from("TintedGlass")),
+        source0: stage,
+        source1: flood,
+    }
+    .into();
+    let tinted: IGraphicsEffectSource = tinted_eff.cast().ok()?;
+
+    // 叠加曲面液态玻璃高光反射层（顶部镜面高光 + 底部折射回光）
+    let src_sheen = CompositionEffectSourceParameter::Create(&HSTRING::from("sheen")).ok()?;
+    let src_sheen_iface: IGraphicsEffectSource = src_sheen.cast().ok()?;
+
+    let final_eff: IGraphicsEffect = CompositeEffect {
+        name: Mutex::new(HSTRING::from("LiquidGlassFinal")),
+        source0: tinted,
+        source1: src_sheen_iface,
+    }
+    .into();
+
+    let factory = compositor.CreateEffectFactory(&final_eff).ok()?;
+    let effect_brush = factory.CreateBrush().ok()?;
+    effect_brush
+        .SetSourceParameter(&HSTRING::from("backdrop"), backdrop)
+        .ok()?;
+    effect_brush
+        .SetSourceParameter(&HSTRING::from("sheen"), sheen)
+        .ok()?;
+    effect_brush.cast::<CompositionBrush>().ok()
 }
 
 fn build_effect_brush(compositor: &Compositor, mode: BlurBrushMode) -> Option<CompositionBrush> {
     match mode {
-        BlurBrushMode::GlassSheen { tint } => build_glass_sheen_brush(compositor, tint),
+        BlurBrushMode::GlassRim {
+            light_surface,
+            horizontal,
+        } => build_glass_rim_brush(compositor, light_surface, horizontal),
         BlurBrushMode::Frosted { blur_amount, tint } => {
             let backdrop = compositor.CreateBackdropBrush().ok()?;
             let src_param =
@@ -576,50 +982,38 @@ fn build_effect_brush(compositor: &Compositor, mode: BlurBrushMode) -> Option<Co
                 .ok()?;
             effect_brush.cast::<CompositionBrush>().ok()
         }
-        BlurBrushMode::LiquidGlass { blur_amount, tint } => {
-            let backdrop = compositor.CreateBackdropBrush().ok()?;
-            let src_param =
-                CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop")).ok()?;
-            let src_param_iface: IGraphicsEffectSource = src_param.cast().ok()?;
+        BlurBrushMode::LiquidGlass {
+            blur_amount,
+            tint,
+            use_host_backdrop,
+        } => {
+            let backdrop: CompositionBrush = if use_host_backdrop {
+                compositor
+                    .CreateHostBackdropBrush()
+                    .and_then(|b| b.cast::<CompositionBrush>())
+                    .or_else(|_| {
+                        compositor
+                            .CreateBackdropBrush()
+                            .and_then(|b| b.cast::<CompositionBrush>())
+                    })
+                    .ok()?
+            } else {
+                compositor
+                    .CreateBackdropBrush()
+                    .and_then(|b| b.cast::<CompositionBrush>())
+                    .ok()?
+            };
+            let sheen = build_liquid_sheen_brush(compositor, tint, use_host_backdrop)?;
 
-            // 液态玻璃采用更清澈的折射模糊 + 1.55x 色彩饱和度增强，呈现出饱满晶莹的光学厚玻璃观感
-            let crisp_blur = (blur_amount * 0.72).clamp(3.0, 32.0);
-            let blur_eff: IGraphicsEffect = GaussianBlurEffect {
-                name: Mutex::new(HSTRING::from("BlurEffect")),
-                source: src_param_iface,
-                blur_amount: crisp_blur,
-            }
-            .into();
-            let blur: IGraphicsEffectSource = blur_eff.cast().ok()?;
+            // 苹果液态玻璃的核心：极清澈的光学折射模糊（默认 ~5.4px），背后景物轮廓与色泽晶莹鲜活
+            let crisp_blur = (blur_amount * 0.30).clamp(2.2, 13.0);
 
-            let sat_eff: IGraphicsEffect = SaturationEffect {
-                name: Mutex::new(HSTRING::from("SaturationEffect")),
-                source: blur,
-                saturation: 1.55,
-            }
-            .into();
-            let sat: IGraphicsEffectSource = sat_eff.cast().ok()?;
-
-            let flood_eff: IGraphicsEffect = FloodEffect {
-                name: Mutex::new(HSTRING::from("FloodEffect")),
-                color: tint,
-            }
-            .into();
-            let flood: IGraphicsEffectSource = flood_eff.cast().ok()?;
-
-            let composite: IGraphicsEffect = CompositeEffect {
-                name: Mutex::new(HSTRING::from("CompositeEffect")),
-                source0: sat,
-                source1: flood,
-            }
-            .into();
-
-            let factory = compositor.CreateEffectFactory(&composite).ok()?;
-            let effect_brush = factory.CreateBrush().ok()?;
-            effect_brush
-                .SetSourceParameter(&HSTRING::from("backdrop"), &backdrop)
-                .ok()?;
-            effect_brush.cast::<CompositionBrush>().ok()
+            try_build_liquid_glass_graph(compositor, &backdrop, &sheen, crisp_blur, tint, true)
+                .or_else(|| {
+                    try_build_liquid_glass_graph(
+                        compositor, &backdrop, &sheen, crisp_blur, tint, false,
+                    )
+                })
         }
     }
 }

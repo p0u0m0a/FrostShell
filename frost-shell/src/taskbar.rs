@@ -233,10 +233,9 @@ pub fn apply_composition(hwnd: HWND, appearance: Appearance, win11_xaml_active: 
                 }
             }
         }
-        TaskbarStyle::Acrylic | TaskbarStyle::LiquidGlass => {
+        TaskbarStyle::Acrylic => {
             // WCA Acrylic 在 alpha == 0 时会被 DWM 关闭，保底为 1；
             // AccentFlags 必须为 0，确保 Win11 24H2/26H2 正确平滑混合颜色与不透明度且失焦不降级。
-            // 液态玻璃模式由底层 WCA 提供通透背景模糊，表层再由 XAML 叠加镜面高光反射与晶透边线。
             let mut color = appearance.to_abgr();
             if (color >> 24) == 0 {
                 color |= 0x0100_0000;
@@ -246,6 +245,28 @@ pub fn apply_composition(hwnd: HWND, appearance: Appearance, win11_xaml_active: 
                 accent_flags: 0,
                 gradient_color: color,
                 animation_id: 0,
+            }
+        }
+        TaskbarStyle::LiquidGlass => {
+            if win11_xaml_active {
+                // Win11 下关闭发雾的 WCA 旧亚克力，交由 XAML HostBackdropBrush 直接渲染晶透液态玻璃折射管线！
+                AccentPolicy {
+                    accent_state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
+                    accent_flags: 2,
+                    gradient_color: 0x0000_0000,
+                    animation_id: 0,
+                }
+            } else {
+                let mut color = appearance.to_abgr();
+                if (color >> 24) == 0 {
+                    color |= 0x1800_0000;
+                }
+                AccentPolicy {
+                    accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+                    accent_flags: 0,
+                    gradient_color: color,
+                    animation_id: 0,
+                }
             }
         }
         TaskbarStyle::Opaque => {
@@ -287,7 +308,9 @@ static WCA_NONCE: AtomicU32 = AtomicU32::new(0);
 /// 强制绕过 Win11 DWM 同值缓存短路（通过最低位 1/255 肉眼不可见颜色微扰触发重绘，零闪烁；同时覆盖 Clear / Blur / Acrylic）
 pub fn force_reapply_composition(hwnd: HWND, mut appearance: Appearance, win11_xaml_active: bool) {
     let bit = WCA_NONCE.fetch_add(1, Ordering::Relaxed) & 1;
-    if appearance.style == TaskbarStyle::Clear {
+    if appearance.style == TaskbarStyle::Clear
+        || (appearance.style == TaskbarStyle::LiquidGlass && win11_xaml_active)
+    {
         let mut policy = AccentPolicy {
             accent_state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
             accent_flags: 2,

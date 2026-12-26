@@ -11,14 +11,14 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{CreateEventW, OpenEventW, SetEvent, EVENT_ALL_ACCESS};
 
-/// FrostShell TAP COM 类唯一标识 v6: {D0A014C3-BF7E-D9F5-A0C8-7EB5FF981476}
-pub const TAP_CLSID: GUID = GUID::from_u128(0xd0a014c3_bf7e_d9f5_a0c8_7eb5ff981476);
+/// FrostShell TAP COM 类唯一标识 v8: {F2C236E5-D190-F1B7-C2EA-90D711BA3698}
+pub const TAP_CLSID: GUID = GUID::from_u128(0xf2c236e5_d190_f1b7_c2ea_90d711ba3698);
 
 pub const SHM_MAGIC: u32 = 0x4652_5354; // "FRST"
-pub const SHM_VERSION: u32 = 6;
+pub const SHM_VERSION: u32 = 8;
 
-pub const SHM_NAME_STR: &str = "Local\\FrostShellState_v6";
-pub const EVENT_NAME_STR: &str = "Local\\FrostShellEvent_v6";
+pub const SHM_NAME_STR: &str = "Local\\FrostShellState_v8";
+pub const EVENT_NAME_STR: &str = "Local\\FrostShellEvent_v8";
 pub const FLYOUT_STATE_FILENAME: &str = "frostshell_state.bin";
 
 /// 5 大系统弹出面板数量与独立位掩码
