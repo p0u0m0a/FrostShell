@@ -3,6 +3,7 @@
 mod autostart;
 mod conflict;
 mod detector;
+mod fluent_ui;
 mod icon;
 mod taskbar;
 mod ui;
