@@ -1,14 +1,16 @@
 use crate::autostart;
+use crate::conflict;
 use crate::detector::{capture_system_snapshot, resolve_scene};
 use crate::icon::create_app_icon;
 use crate::taskbar::{
     apply_composition, attached_flyout_host_count, enumerate_taskbars, flyout_theme_tint_rgb,
     force_reapply_composition, get_windows_build, is_system_light_theme, is_windows_11,
-    reset_input_switcher_gate, restore_all_taskbars, trigger_active_host_tap_injection,
-    trigger_input_switcher_fast_scan, trigger_win11_tap_injection, write_flyout_state_file,
+    reset_input_switcher_gate, restore_all_taskbars, tap_runtime_dir,
+    trigger_active_host_tap_injection, trigger_input_switcher_fast_scan,
+    trigger_win11_tap_injection, write_flyout_state_file,
 };
 use frost_shared::{
-    to_wide_null, AppConfig, Appearance, SceneKind, SharedStateChannel, TaskbarStyle,
+    to_wide_null, AppConfig, Appearance, SceneKind, SharedStateChannel, TaskbarStyle, SHM_VERSION,
     XAML_BG_HIDE, XAML_BG_RESTORE, XAML_BG_SOLID,
 };
 use std::cell::RefCell;
@@ -36,19 +38,20 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetSystemMetrics, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
-    BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
-    EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, HICON, HMENU, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ENDSESSION, WM_HSCROLL, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetMessageW, GetSystemMetrics, IsWindowVisible, KillTimer, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK,
+    BM_SETCHECK, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, HICON, HMENU,
+    IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_ENDSESSION, WM_HSCROLL, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETFONT,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const TBM_GETPOS: u32 = 0x0400;
@@ -84,6 +87,7 @@ const IDM_TOGGLE_FLY_NOTIF: usize = 2036;
 const IDM_TOGGLE_FLY_INPUT: usize = 2037;
 const IDM_TOGGLE_AUTOSTART: usize = 2031;
 const IDM_REINJECT_TAP: usize = 2040;
+const IDM_CLEAN_CONFLICT: usize = 2041;
 const IDM_EXIT: usize = 2099;
 
 // 设置窗口控件 ID
@@ -115,6 +119,7 @@ const IDC_BTN_SAVE: i32 = 3050;
 const IDC_BTN_RESET: i32 = 3051;
 const IDC_BTN_RECONNECT_TAP: i32 = 3052;
 const IDC_BTN_HIDE: i32 = 3053;
+const IDC_BTN_CLEAN_CONFLICT: i32 = 3054;
 
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
@@ -173,6 +178,8 @@ pub struct AppRuntime {
     last_fg_hwnd: isize,
     last_any_maximized: bool,
     force_reapply_ticks: u8,
+    cached_conflict: Option<String>,
+    last_conflict_check: std::time::Instant,
     hooks: Vec<HWINEVENTHOOK>,
     settings: Option<SettingsControls>,
     restored: bool,
@@ -382,6 +389,8 @@ pub fn run_app(channel: Arc<SharedStateChannel>, open_settings_on_start: bool) {
         last_fg_hwnd: 0,
         last_any_maximized: false,
         force_reapply_ticks: 4,
+        cached_conflict: conflict::quick_running_conflict_label(),
+        last_conflict_check: std::time::Instant::now(),
         hooks,
         settings: None,
         restored: false,
@@ -690,6 +699,7 @@ impl AppRuntime {
             append(IDM_TOGGLE_AUTOSTART, "开机自动启动", autostart::is_enabled());
             sep();
 
+            append(IDM_CLEAN_CONFLICT, "一键检测并清理冲突软件...", false);
             if self.is_win11 {
                 append(IDM_REINJECT_TAP, "重新挂载 Win11 XAML TAP", false);
             }
@@ -806,8 +816,10 @@ impl AppRuntime {
                     false,
                 );
                 trigger_win11_tap_injection(self.channel.clone(), true);
+                self.force_reapply_ticks = 6;
                 self.apply_taskbar_tick();
             }
+            IDM_CLEAN_CONFLICT => {}
             IDM_EXIT => {
                 self.cleanup_on_exit();
                 unsafe { PostQuitMessage(0) };
@@ -829,7 +841,17 @@ impl AppRuntime {
         self.refresh_settings_ui();
     }
 
+    fn refresh_conflict_cache(&mut self, force: bool) {
+        if force || self.last_conflict_check.elapsed().as_secs() >= 4 {
+            self.cached_conflict = conflict::quick_running_conflict_label();
+            self.last_conflict_check = std::time::Instant::now();
+        }
+    }
+
     fn status_summary(&self) -> String {
+        if let Some(ref exe) = self.cached_conflict {
+            return format!("⚠ 检测到冲突软件: {exe} — 请点击底部「清理冲突」");
+        }
         let os_str = if self.is_win11 {
             format!("Win11 ({})", self.win_build)
         } else {
@@ -1355,14 +1377,14 @@ impl AppRuntime {
             false,
         );
 
-        // 底部按钮行
+        // 底部按钮行（5 个按钮精准对齐 x=16..508）
         let _ = create_ctrl(
             "BUTTON",
             "保存配置",
             base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
             16,
             520,
-            108,
+            82,
             32,
             IDC_BTN_SAVE,
             true,
@@ -1371,31 +1393,42 @@ impl AppRuntime {
             "BUTTON",
             "恢复默认",
             base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
-            136,
+            106,
             520,
-            108,
+            82,
             32,
             IDC_BTN_RESET,
             false,
         );
         let _ = create_ctrl(
             "BUTTON",
-            "重连 XAML TAP",
+            "清理冲突",
             base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
-            256,
+            196,
             520,
-            124,
+            92,
+            32,
+            IDC_BTN_CLEAN_CONFLICT,
+            false,
+        );
+        let _ = create_ctrl(
+            "BUTTON",
+            "重连 TAP",
+            base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            296,
+            520,
+            102,
             32,
             IDC_BTN_RECONNECT_TAP,
             false,
         );
         let _ = create_ctrl(
             "BUTTON",
-            "隐藏到托盘",
+            "隐藏托盘",
             base | WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
-            392,
+            406,
             520,
-            116,
+            102,
             32,
             IDC_BTN_HIDE,
             false,
@@ -1767,6 +1800,137 @@ fn default_theme_aware_config() -> AppConfig {
     cfg
 }
 
+fn reapply_after_conflict_clean() {
+    with_app(|app| {
+        if app.is_win11 {
+            write_flyout_state_file(
+                app.config.flyout_mask(),
+                app.config.flyout_tint_opacity,
+                false,
+            );
+            trigger_win11_tap_injection(app.channel.clone(), true);
+        }
+        app.force_reapply_ticks = 6;
+        app.apply_taskbar_tick();
+        app.refresh_conflict_cache(true);
+        app.refresh_settings_ui();
+    });
+}
+
+fn show_msg_box(owner: HWND, title: &str, text: &str, flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE) -> windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_RESULT {
+    let w_title = to_wide_null(title);
+    let w_text = to_wide_null(text);
+    unsafe { MessageBoxW(owner, PCWSTR(w_text.as_ptr()), PCWSTR(w_title.as_ptr()), flags) }
+}
+
+fn run_clean_conflicts_flow(owner: HWND) {
+    let report = conflict::scan_conflicts();
+    let runtime_dir = tap_runtime_dir();
+    let active_dll = format!("frostshell_tap_v{SHM_VERSION}.dll");
+
+    if !report.has_any() {
+        let res = conflict::clean_conflicts(&report, &runtime_dir, &active_dll);
+        reapply_after_conflict_clean();
+        let msg = format!(
+            "未检测到同类任务栏冲突软件或冲突开机自启项。\n\n\
+             • 已清理旧版运行期 DLL 缓存：{} 个\n\
+             • 已重新同步并接管任务栏与系统面板。",
+            res.cleaned_files
+        );
+        let _ = show_msg_box(
+            owner,
+            "FrostShell — 冲突检测结果",
+            &msg,
+            MB_OK | MB_ICONINFORMATION,
+        );
+        return;
+    }
+
+    if !report.has_actionable_conflicts() {
+        let res = conflict::clean_conflicts(&report, &runtime_dir, &active_dll);
+        reapply_after_conflict_clean();
+        let dlls = report.explorer_dlls.join("、");
+        let msg = format!(
+            "未检测到正在运行的同类后台进程或冲突自启项，但发现资源管理器（explorer.exe）当前已加载第三方任务栏/壳层模块：\n\
+             • {dlls}\n\n\
+             已完成：\n\
+             • 清理旧版运行期 DLL 缓存：{} 个\n\
+             • 重新同步并接管任务栏与系统面板\n\n\
+             提示：如果任务栏切换窗口后仍有异常，请在对应工具（如 Windhawk / ExplorerPatcher）中关闭任务栏 Mod，或重启一次资源管理器。",
+            res.cleaned_files
+        );
+        let _ = show_msg_box(
+            owner,
+            "FrostShell — 冲突检测结果",
+            &msg,
+            MB_OK | MB_ICONWARNING,
+        );
+        return;
+    }
+
+    let mut prompt = String::from("检测到以下可能与 FrostShell 冲突的同类任务栏软件：\n\n");
+    if !report.processes.is_empty() {
+        prompt.push_str("【正在运行的进程】\n");
+        for p in &report.processes {
+            prompt.push_str(&format!("• {} (PID {}) — {}\n", p.exe_name, p.pid, p.label));
+        }
+        prompt.push('\n');
+    }
+    if !report.autostart_entries.is_empty() {
+        prompt.push_str("【冲突开机自启项】\n");
+        for a in &report.autostart_entries {
+            prompt.push_str(&format!("• {} ({})\n", a.value_name, a.label));
+        }
+        prompt.push('\n');
+    }
+    if !report.explorer_dlls.is_empty() {
+        prompt.push_str("【已注入资源管理器的第三方模块】\n");
+        prompt.push_str(&format!("• {}\n\n", report.explorer_dlls.join("、")));
+    }
+    prompt.push_str("是否立即一键结束以上冲突进程、移除对应开机自启项，并清理旧版缓存后重新接管任务栏？");
+
+    let choice = show_msg_box(
+        owner,
+        "FrostShell — 检测到同类任务栏软件冲突",
+        &prompt,
+        MB_YESNO | MB_ICONWARNING,
+    );
+    if choice != IDYES {
+        return;
+    }
+
+    let res = conflict::clean_conflicts(&report, &runtime_dir, &active_dll);
+    reapply_after_conflict_clean();
+
+    let mut summary = format!(
+        "冲突清理已完成：\n\n\
+         • 已结束冲突进程：{} 个\n\
+         • 已移除冲突开机自启项：{} 个\n\
+         • 已清理旧版运行期 DLL 缓存：{} 个\n\
+         • 已重新同步并接管任务栏与系统面板。",
+        res.killed_procs, res.removed_runs, res.cleaned_files
+    );
+
+    let had_windhawk = report.processes.iter().any(|p| p.is_windhawk);
+    if !report.explorer_dlls.is_empty() || had_windhawk {
+        let extra = if !report.explorer_dlls.is_empty() {
+            format!("（{}）", report.explorer_dlls.join("、"))
+        } else {
+            String::new()
+        };
+        summary.push_str(&format!(
+            "\n\n提示：检测到已注入资源管理器的第三方模块{extra}。如任务栏仍偶发变白或恢复默认，请在对应软件中禁用任务栏 Mod 或在任务管理器中重启一次「Windows 资源管理器」。"
+        ));
+    }
+
+    let _ = show_msg_box(
+        owner,
+        "FrostShell — 冲突清理完成",
+        &summary,
+        MB_OK | MB_ICONINFORMATION,
+    );
+}
+
 unsafe fn set_text(hwnd: HWND, text: &str) {
     let w = to_wide_null(text);
     let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
@@ -1837,7 +2001,18 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_COMMAND => {
             let cmd = (wparam.0 & 0xFFFF) as usize;
-            with_app(|app| app.handle_tray_command(cmd));
+            if cmd == IDM_CLEAN_CONFLICT {
+                let owner = with_app(|app| {
+                    app.settings
+                        .as_ref()
+                        .map(|s| s.hwnd)
+                        .unwrap_or(app.host_hwnd)
+                })
+                .unwrap_or(hwnd);
+                run_clean_conflicts_flow(owner);
+            } else {
+                with_app(|app| app.handle_tray_command(cmd));
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -2010,14 +2185,20 @@ unsafe extern "system" fn settings_wnd_proc(
                         false,
                     );
                     trigger_win11_tap_injection(app.channel.clone(), true);
+                    app.force_reapply_ticks = 6;
                     app.apply_taskbar_tick();
                     app.refresh_settings_ui();
                 }
+                IDC_BTN_CLEAN_CONFLICT => {}
                 IDC_BTN_HIDE => {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 _ => {}
             });
+
+            if id == IDC_BTN_CLEAN_CONFLICT {
+                run_clean_conflicts_flow(hwnd);
+            }
 
             if id == IDC_COLOR_BTN {
                 if let Some((owner, scene, rgb, mut cust)) =
@@ -2041,6 +2222,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_STATUS_UI {
                 with_app(|app| {
+                    app.refresh_conflict_cache(false);
                     let status = app.status_summary();
                     if let Some(ref ui) = app.settings {
                         set_text(ui.status_label, &status);

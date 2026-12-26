@@ -30,12 +30,13 @@
 ### 4. 安全与零残留
 - 纯用户态运行，不修改系统文件或注册表外观项（仅当主动勾选「开机自动启动」时写入 `HKCU\...\Run\FrostShell`）
 - 退出软件或进程异常终止时，自动还原任务栏及全部 5 处系统面板的原始画刷与不透明度
+- 内置 **冲突检测与一键清理**（自动识别 TranslucentTB / TaskbarX / RoundedTB / SmartTaskbar / MicaForEveryone / Windhawk 等同类任务栏抢占软件，支持一键结束冲突并重新接管）
 
 ---
 
 ## 使用方法
 
-1. 从 [Releases](https://github.com/p0u0m0a/FrostShell/releases) 下载 `FrostShell-v1.0.3-Win11-x64.zip` 解压，或直接双击 `FrostShell.exe`。
+1. 从 [Releases](https://github.com/p0u0m0a/FrostShell/releases) 下载 `FrostShell-v1.1.0-Win11-x64.zip` 解压，或直接双击 `FrostShell.exe`。
 2. 首次运行时会自动将运行时模块释放至 `C:\ProgramData\FrostShell\` 并自动配置 AppContainer / LPAC 权限，从桌面、下载目录或任意位置启动均可生效（注：五大系统面板模糊化与图标悬停弹跳仅支持 **Windows 11**；Windows 10 仅支持任务栏美化）。
 3. 程序常驻右下角系统托盘：
    - **左键单击托盘图标**：打开设置窗口

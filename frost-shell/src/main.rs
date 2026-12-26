@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod autostart;
+mod conflict;
 mod detector;
 mod icon;
 mod taskbar;
