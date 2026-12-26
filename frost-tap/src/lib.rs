@@ -179,6 +179,7 @@ struct TrackedElement {
 struct CachedBrushes {
     acrylic: Option<IAcrylicBrush>,
     solid: Option<ISolidColorBrush>,
+    transparent: Option<ISolidColorBrush>,
 }
 
 unsafe impl Send for TrackedElement {}
@@ -217,6 +218,29 @@ impl TrackedElement {
                 self.set_opacity(1.0);
             }
             XAML_BG_HIDE => {
+                // 同时把 Fill 置为全透明 + Opacity=0，即使 Win11 最大化动画试图把 Opacity 拉回 1.0 也绝不发白发灰！
+                if let Some(ref shape) = self.shape {
+                    let trans_opt = {
+                        let mut cache = self.brushes.lock().unwrap();
+                        if cache.transparent.is_none() {
+                            cache.transparent = create_solid_color_brush(WinRtColor {
+                                a: 0,
+                                r: 0,
+                                g: 0,
+                                b: 0,
+                            });
+                        }
+                        cache
+                            .transparent
+                            .as_ref()
+                            .and_then(|s| s.cast::<IBrush>().ok())
+                    };
+                    if let Some(brush) = trans_opt {
+                        unsafe {
+                            let _ = shape.put_Fill(brush.as_raw());
+                        }
+                    }
+                }
                 self.set_opacity(0.0);
             }
             XAML_BG_ACRYLIC => {
@@ -500,6 +524,7 @@ struct TapInner {
     attached_tid: u32,
     attached_disp_key: usize,
     nodes: HashMap<u64, NodeMeta>,
+    bg_container_handles: HashSet<u64>,
     elements: Vec<Arc<TrackedElement>>,
     icons: Vec<Arc<TrackedIcon>>,
     flyout_targets: Vec<Arc<TrackedFlyoutTarget>>,
@@ -537,6 +562,7 @@ impl TaskbarTapSite {
                 attached_tid: 0,
                 attached_disp_key: 0,
                 nodes: HashMap::new(),
+                bg_container_handles: HashSet::new(),
                 elements: Vec::new(),
                 icons: Vec::new(),
                 flyout_targets: Vec::new(),
@@ -658,6 +684,7 @@ impl TaskbarTapSite {
                         if let Ok(mut g) = inner_arc.lock() {
                             g.release_dedup_keys();
                             g.elements.clear();
+                            g.bg_container_handles.clear();
                             g.flyout_targets.clear();
                             g.flyout_brushes.clear();
                             g.nodes.clear();
@@ -924,6 +951,7 @@ impl IObjectWithSite_Impl for TaskbarTapSite_Impl {
             let targets: Vec<Arc<TrackedFlyoutTarget>> = guard.flyout_targets.drain(..).collect();
             let brushes: Vec<Arc<TrackedFlyoutBrush>> = guard.flyout_brushes.drain(..).collect();
             guard.nodes.clear();
+            guard.bg_container_handles.clear();
             if let Some(ref ch) = guard.channel {
                 ch.state().tap_connected.store(0, Ordering::Release);
             }
@@ -1338,6 +1366,7 @@ impl IVisualTreeServiceCallback_Impl for TaskbarTapSite_Impl {
                     return S_OK;
                 }
                 guard.nodes.remove(&element.handle);
+                guard.bg_container_handles.remove(&element.handle);
                 let before_e = guard.elements.len();
                 let before_i = guard.icons.len();
                 let before_t = guard.flyout_targets.len();
@@ -1367,6 +1396,12 @@ impl IVisualTreeServiceCallback_Impl for TaskbarTapSite_Impl {
                 return S_OK;
             }
             let role = classify_flyout_target(&guard.nodes, relation.parent, &name, &ty);
+            if ty == "Taskbar.TaskbarBackground"
+                || name == "BackgroundControl"
+                || name == "HoverFlyoutBackgroundControl"
+            {
+                guard.bg_container_handles.insert(element.handle);
+            }
             guard.nodes.insert(
                 element.handle,
                 NodeMeta {
@@ -1587,27 +1622,34 @@ impl IVisualTreeServiceCallback2_Impl for TaskbarTapSite_Impl {
         _element_state: u32,
         _context: PCWSTR,
     ) -> HRESULT {
-        let (elem_opt, fly_opt, desired) = {
+        let (elems_to_apply, fly_opt, desired) = {
             let Ok(guard) = self.inner.lock() else {
                 return S_OK;
             };
             if guard.stopped.load(Ordering::Acquire) {
                 return S_OK;
             }
-            let found_e = guard.elements.iter().find(|e| e.handle == element).cloned();
+            let elems = if guard.bg_container_handles.contains(&element) {
+                // 当父容器 Taskbar.TaskbarBackground 发生最大化/失焦 VisualState 切换时，立即重申所有任务栏背景与细线！
+                guard.elements.clone()
+            } else if let Some(found_e) = guard.elements.iter().find(|e| e.handle == element) {
+                vec![found_e.clone()]
+            } else {
+                Vec::new()
+            };
             let found_f = guard
                 .flyout_targets
                 .iter()
                 .find(|t| t.handle.load(Ordering::Acquire) == element)
                 .cloned();
             (
-                found_e,
+                elems,
                 found_f,
                 TaskbarTapSite::read_desired(&guard.channel, &guard.state_file),
             )
         };
 
-        if let Some(target) = elem_opt {
+        for target in elems_to_apply {
             target.apply(desired);
         }
         if let Some(ft) = fly_opt {

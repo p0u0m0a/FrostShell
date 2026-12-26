@@ -170,6 +170,9 @@ pub struct AppRuntime {
     is_win11: bool,
     last_primary_scene: SceneKind,
     last_start_or_search_open: bool,
+    last_fg_hwnd: isize,
+    last_any_maximized: bool,
+    force_reapply_ticks: u8,
     hooks: Vec<HWINEVENTHOOK>,
     settings: Option<SettingsControls>,
     restored: bool,
@@ -376,6 +379,9 @@ pub fn run_app(channel: Arc<SharedStateChannel>, open_settings_on_start: bool) {
         is_win11,
         last_primary_scene: SceneKind::Desktop,
         last_start_or_search_open: false,
+        last_fg_hwnd: 0,
+        last_any_maximized: false,
+        force_reapply_ticks: 4,
         hooks,
         settings: None,
         restored: false,
@@ -521,7 +527,26 @@ impl AppRuntime {
         let start_or_search_open = snap.start_menu_open || snap.search_menu_open;
         let start_or_search_changed = start_or_search_open != self.last_start_or_search_open;
         self.last_start_or_search_open = start_or_search_open;
+
+        let cur_fg = unsafe { GetForegroundWindow() }.0 as isize;
+        let fg_changed = cur_fg != self.last_fg_hwnd;
+        self.last_fg_hwnd = cur_fg;
+
+        let any_maximized = snap.per_monitor.values().any(|s| s.has_maximized);
+        let max_changed = any_maximized != self.last_any_maximized;
+        self.last_any_maximized = any_maximized;
+
+        if fg_changed || max_changed || start_or_search_changed {
+            // 软件切换/最大化/开始菜单开关后连续 4 个周期（~600ms）巩固重绘，彻底压制 Win11 最大化渐变动画覆写
+            self.force_reapply_ticks = 4;
+        }
+        let burst_reapply = self.force_reapply_ticks > 0;
+        if self.force_reapply_ticks > 0 {
+            self.force_reapply_ticks -= 1;
+        }
+
         let mut primary_appearance: Option<Appearance> = None;
+        let mut any_scene_changed = false;
 
         for tb in &taskbars {
             let (scene, appearance) = if let Some(p) = preview {
@@ -530,6 +555,9 @@ impl AppRuntime {
                 resolve_scene(&self.config, &snap, tb.monitor.0 as isize)
             };
             let scene_changed = scene != prev_scene;
+            if scene_changed {
+                any_scene_changed = true;
+            }
             if tb.is_primary || primary_appearance.is_none() {
                 if tb.is_primary {
                     self.last_primary_scene = scene;
@@ -537,8 +565,8 @@ impl AppRuntime {
                 primary_appearance = Some(appearance);
             }
             if scene_changed
+                || burst_reapply
                 || start_or_search_open
-                || start_or_search_changed
                 || matches!(scene, SceneKind::StartMenu | SceneKind::SearchMenu)
             {
                 force_reapply_composition(tb.hwnd, appearance, win11_tap_ready);
@@ -566,6 +594,10 @@ impl AppRuntime {
                 self.config.flyout_tint_opacity,
                 flyout_theme_tint_rgb(),
             );
+            if burst_reapply || any_scene_changed {
+                // 通知 XAML TAP 立即重申 BackgroundFill 透明，彻底对抗 Win11 最大化 VisualState 回写
+                self.channel.force_notify();
+            }
         }
     }
 

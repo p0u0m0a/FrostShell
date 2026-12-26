@@ -282,10 +282,27 @@ pub fn apply_composition(hwnd: HWND, appearance: Appearance, win11_xaml_active: 
 
 static WCA_NONCE: AtomicU32 = AtomicU32::new(0);
 
-/// 强制绕过 Win11 DWM 同值缓存短路（通过最低位 1/255 肉眼不可见颜色微扰触发重绘，零闪烁）
+/// 强制绕过 Win11 DWM 同值缓存短路（通过最低位 1/255 肉眼不可见颜色微扰触发重绘，零闪烁；同时覆盖 Clear / Blur / Acrylic）
 pub fn force_reapply_composition(hwnd: HWND, mut appearance: Appearance, win11_xaml_active: bool) {
+    let bit = WCA_NONCE.fetch_add(1, Ordering::Relaxed) & 1;
+    if appearance.style == TaskbarStyle::Clear {
+        let mut policy = AccentPolicy {
+            accent_state: ACCENT_ENABLE_TRANSPARENTGRADIENT,
+            accent_flags: 2,
+            gradient_color: bit, // alpha=0，肉眼完全透明，但绕过 DWM 同值缓存
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: WCA_ACCENT_POLICY,
+            pv_data: &mut policy as *mut AccentPolicy as *mut c_void,
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        unsafe {
+            let _ = SetWindowCompositionAttribute(hwnd.0, &mut data);
+        }
+        return;
+    }
     if matches!(appearance.style, TaskbarStyle::Blur | TaskbarStyle::Acrylic) {
-        let bit = WCA_NONCE.fetch_add(1, Ordering::Relaxed) & 1;
         if appearance.style == TaskbarStyle::Blur && win11_xaml_active {
             let base = if is_system_light_theme() {
                 0x01_F3_F3_F2
@@ -334,10 +351,6 @@ pub fn tap_runtime_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."))
-}
-
-pub fn tap_dll_path() -> PathBuf {
-    tap_runtime_dir().join(format!("frostshell_tap_v{SHM_VERSION}.dll"))
 }
 
 /// 确保运行目录中存在与当前版本一致的 frostshell_tap_v{N}.dll（避免旧版占用导致热升级覆写失败）

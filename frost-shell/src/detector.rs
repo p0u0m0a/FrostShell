@@ -2,7 +2,9 @@ use frost_shared::{AppConfig, Appearance, SceneKind};
 use std::collections::HashMap;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -10,9 +12,7 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
-};
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, GWL_STYLE,
@@ -52,6 +52,42 @@ const IGNORED_CLASSES: &[&str] = &[
     "TopLevelWindowForOverflowXamlIsland",
     "FrostShellSettings",
 ];
+
+const IGNORED_FULLSCREEN_EXES: &[&str] = &[
+    "explorer.exe",
+    "shellexperiencehost.exe",
+    "shellhost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "searchapp.exe",
+    "textinputhost.exe",
+    "wallpaper32.exe",
+    "wallpaper64.exe",
+    "webwallpaper32.exe",
+    "lively.exe",
+    "deskbox.exe",
+];
+
+fn get_visible_window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok();
+    if dwm_ok && rect.right > rect.left && rect.bottom > rect.top {
+        return Some(rect);
+    }
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+        Some(rect)
+    } else {
+        None
+    }
+}
 
 fn get_class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
@@ -141,10 +177,9 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         return BOOL(1);
     }
 
-    let mut rect = RECT::default();
-    if GetWindowRect(hwnd, &mut rect).is_err() {
+    let Some(rect) = get_visible_window_rect(hwnd) else {
         return BOOL(1);
-    }
+    };
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
     if width <= 10 || height <= 10 {
@@ -155,26 +190,33 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     let mon_key = mon.0 as isize;
     let entry = ctx.per_monitor.entry(mon_key).or_default();
 
-    if IsZoomed(hwnd).as_bool() {
+    let is_zoomed = IsZoomed(hwnd).as_bool();
+    if is_zoomed {
         entry.has_maximized = true;
     }
 
-    // 检查是否覆盖整个显示器（含任务栏区域）以判定全屏应用/游戏
-    let mon_rect = *ctx
-        .monitor_rects
-        .entry(mon_key)
-        .or_insert_with(|| get_monitor_rect(mon).unwrap_or_default());
+    // 仅对当前前台窗口判定全屏（使用 DWM 真实可见边界，排除带标题栏的普通最大化窗口与桌面/壁纸/外壳进程），
+    // 彻底避免 Wallpaper Engine / 悬浮窗 / Chrome / Edge / Electron 普通软件误触全屏导致任务栏还原！
+    if hwnd == ctx.fg_hwnd {
+        let mon_rect = *ctx
+            .monitor_rects
+            .entry(mon_key)
+            .or_insert_with(|| get_monitor_rect(mon).unwrap_or_default());
 
-    if mon_rect.right > mon_rect.left
-        && rect.left <= mon_rect.left
-        && rect.top <= mon_rect.top
-        && rect.right >= mon_rect.right
-        && rect.bottom >= mon_rect.bottom
-    {
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let is_borderless = (style & WS_CAPTION.0) == 0;
-        if is_borderless || hwnd == ctx.fg_hwnd {
-            entry.has_fullscreen = true;
+        if mon_rect.right > mon_rect.left
+            && rect.left <= mon_rect.left
+            && rect.top <= mon_rect.top
+            && rect.right >= mon_rect.right
+            && rect.bottom >= mon_rect.bottom
+        {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let has_caption = (style & WS_CAPTION.0) != 0;
+            if !(is_zoomed && has_caption) {
+                let exe = get_process_exe_name(hwnd);
+                if !IGNORED_FULLSCREEN_EXES.iter().any(|&e| e == exe) {
+                    entry.has_fullscreen = true;
+                }
+            }
         }
     }
 
@@ -190,9 +232,9 @@ pub fn capture_system_snapshot() -> SystemSceneSnapshot {
         snap.battery_saver = power.SystemStatusFlag != 0;
     }
 
-    // 2. D3D 独占全屏检测
+    // 2. 仅检测真正的 D3D 独占全屏游戏（绝不使用 QUNS_BUSY，避免壁纸引擎/视频/办公软件误触发）
     if let Ok(state) = unsafe { SHQueryUserNotificationState() } {
-        snap.d3d_fullscreen = state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY;
+        snap.d3d_fullscreen = state == QUNS_RUNNING_D3D_FULL_SCREEN;
     }
 
     // 3. 前台窗口检测（开始菜单 / 搜索面板 / 前台显示器）
