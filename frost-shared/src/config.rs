@@ -16,16 +16,19 @@ pub enum TaskbarStyle {
     Blur,
     /// 亚克力磨砂 (带颜色与不透明度的磨砂玻璃)
     Acrylic,
+    /// 液态玻璃 (高饱和折射模糊 + 镜面高光反射 + 晶透边框)
+    LiquidGlass,
     /// 纯色填充 (精确 ARGB 纯色或半透明纯色)
     Opaque,
 }
 
 impl TaskbarStyle {
-    pub const ALL: [TaskbarStyle; 5] = [
+    pub const ALL: [TaskbarStyle; 6] = [
         TaskbarStyle::Normal,
         TaskbarStyle::Clear,
         TaskbarStyle::Blur,
         TaskbarStyle::Acrylic,
+        TaskbarStyle::LiquidGlass,
         TaskbarStyle::Opaque,
     ];
 
@@ -35,6 +38,7 @@ impl TaskbarStyle {
             TaskbarStyle::Clear => "完全透明",
             TaskbarStyle::Blur => "毛玻璃模糊",
             TaskbarStyle::Acrylic => "亚克力磨砂",
+            TaskbarStyle::LiquidGlass => "液态玻璃",
             TaskbarStyle::Opaque => "纯色填充",
         }
     }
@@ -45,6 +49,47 @@ impl TaskbarStyle {
 
     pub fn to_index(self) -> usize {
         Self::ALL.iter().position(|&s| s == self).unwrap_or(1)
+    }
+}
+
+/// 任务栏图标悬停动效类型（Win11 GPU 硬件加速）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum IconHoverEffect {
+    /// 经典弹性跳动
+    #[default]
+    Bounce,
+    /// macOS Dock 风格果冻放大缩放
+    DockZoom,
+    /// 轻盈上浮微放
+    FloatLift,
+    /// 趣味钟摆微摇
+    Wiggle,
+}
+
+impl IconHoverEffect {
+    pub const ALL: [IconHoverEffect; 4] = [
+        IconHoverEffect::Bounce,
+        IconHoverEffect::DockZoom,
+        IconHoverEffect::FloatLift,
+        IconHoverEffect::Wiggle,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            IconHoverEffect::Bounce => "弹性跳动",
+            IconHoverEffect::DockZoom => "果冻缩放",
+            IconHoverEffect::FloatLift => "轻盈上浮",
+            IconHoverEffect::Wiggle => "趣味摇摆",
+        }
+    }
+
+    pub fn to_wire_code(self) -> u32 {
+        match self {
+            IconHoverEffect::Bounce => 0,
+            IconHoverEffect::DockZoom => 1,
+            IconHoverEffect::FloatLift => 2,
+            IconHoverEffect::Wiggle => 3,
+        }
     }
 }
 
@@ -426,9 +471,11 @@ pub struct AppConfig {
     pub search_menu: RuleAppearance,
     /// 省电模式时
     pub battery_saver: RuleAppearance,
-    /// 鼠标悬停任务栏图标时是否触发弹跳动画（Win11）
+    /// 鼠标悬停任务栏图标时是否触发交互动效（Win11）
     pub icon_bounce_enabled: bool,
-    /// 图标弹跳高度（逻辑像素，3..=16）
+    /// 图标悬停动效类型（弹性跳动 / 果冻缩放 / 轻盈上浮 / 趣味摇摆）
+    pub icon_hover_effect: IconHoverEffect,
+    /// 图标悬停动效幅度（逻辑像素，3..=16）
     pub icon_bounce_height: i32,
     /// 5 处系统面板的独立外观定制规则
     pub flyouts: FlyoutConfigs,
@@ -462,6 +509,7 @@ impl Default for AppConfig {
                 appearance: Appearance::normal(),
             },
             icon_bounce_enabled: true,
+            icon_hover_effect: IconHoverEffect::Bounce,
             icon_bounce_height: 8,
             flyouts: FlyoutConfigs::default(),
             poll_interval_ms: 150,

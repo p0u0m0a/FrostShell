@@ -8,12 +8,14 @@ use windows::core::{
     implement, interface, HRESULT, HSTRING, IInspectable, IUnknown, IUnknown_Vtbl, Interface,
     PCWSTR, GUID,
 };
+use windows::Foundation::Numerics::Vector2;
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectSource_Impl, IGraphicsEffect_Impl,
 };
+use windows::UI::Color as UiColor;
 use windows::UI::Composition::{
-    CompositionBrush, CompositionEffectSourceParameter, Compositor,
+    CompositionBrush, CompositionEffectSourceParameter, CompositionMappingMode, Compositor,
 };
 use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_OK};
 use windows::Win32::System::WinRT::RoGetActivationFactory;
@@ -21,8 +23,19 @@ use windows::Win32::System::WinRT::RoGetActivationFactory;
 const GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT: u32 = 1;
 
 const CLSID_D2D1_GAUSSIAN_BLUR: GUID = GUID::from_u128(0x1feb6d69_2fe6_4ac9_8c58_1d7f93e7a6a5);
+const CLSID_D2D1_SATURATION: GUID = GUID::from_u128(0x5cb2d9cf_327d_459f_a0ce_40c0b2086bf7);
 const CLSID_D2D1_FLOOD: GUID = GUID::from_u128(0x61c23c20_ae69_4d8e_94cf_50078df638f2);
 const CLSID_D2D1_COMPOSITE: GUID = GUID::from_u128(0x48fc9f51_f6ac_48f1_8b58_3b28ac46f76d);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum BlurBrushMode {
+    /// 经典磨砂/亚克力：Backdrop → GaussianBlur → Tint Flood
+    Frosted { blur_amount: f32, tint: WinRtColor },
+    /// 液态玻璃（Liquid Glass）：Backdrop → 通透高斯折射模糊 → 高饱和度色彩折射 (1.55x) → 晶透底色
+    LiquidGlass { blur_amount: f32, tint: WinRtColor },
+    /// 任务栏液态玻璃表面镜面高光反射层（顶部晶透反光 → 中部清澈 → 底部柔和折射）
+    GlassSheen { tint: WinRtColor },
+}
 
 /// Windows.Graphics.Effects.Interop.IGraphicsEffectD2D1Interop
 #[interface("2FC57384-A068-44D7-A331-30982FCF7177")]
@@ -374,43 +387,241 @@ impl IGraphicsEffectD2D1Interop_Impl for CompositeEffect_Impl {
     }
 }
 
-fn build_effect_brush(
-    compositor: &Compositor,
-    blur_amount: f32,
-    tint: WinRtColor,
-) -> Option<CompositionBrush> {
-    let backdrop = compositor.CreateBackdropBrush().ok()?;
-    let src_param = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop")).ok()?;
-    let src_param_iface: IGraphicsEffectSource = src_param.cast().ok()?;
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct SaturationEffect {
+    name: Mutex<HSTRING>,
+    source: IGraphicsEffectSource,
+    saturation: f32,
+}
 
-    let blur_eff: IGraphicsEffect = GaussianBlurEffect {
-        name: Mutex::new(HSTRING::from("BlurEffect")),
-        source: src_param_iface,
-        blur_amount,
+impl IGraphicsEffectSource_Impl for SaturationEffect_Impl {}
+
+impl IGraphicsEffect_Impl for SaturationEffect_Impl {
+    fn Name(&self) -> windows::core::Result<HSTRING> {
+        Ok(self.name.lock().unwrap().clone())
     }
-    .into();
-    let blur: IGraphicsEffectSource = blur_eff.cast().ok()?;
-
-    let flood_eff: IGraphicsEffect = FloodEffect {
-        name: Mutex::new(HSTRING::from("FloodEffect")),
-        color: tint,
+    fn SetName(&self, name: &HSTRING) -> windows::core::Result<()> {
+        *self.name.lock().unwrap() = name.clone();
+        Ok(())
     }
-    .into();
-    let flood: IGraphicsEffectSource = flood_eff.cast().ok()?;
+}
 
-    let composite: IGraphicsEffect = CompositeEffect {
-        name: Mutex::new(HSTRING::from("CompositeEffect")),
-        source0: blur,
-        source1: flood,
+impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
+    unsafe fn GetEffectId(&self, id: *mut GUID) -> HRESULT {
+        if id.is_null() {
+            return E_INVALIDARG;
+        }
+        *id = CLSID_D2D1_SATURATION;
+        S_OK
     }
-    .into();
 
-    let factory = compositor.CreateEffectFactory(&composite).ok()?;
-    let effect_brush = factory.CreateBrush().ok()?;
-    effect_brush
-        .SetSourceParameter(&HSTRING::from("backdrop"), &backdrop)
+    unsafe fn GetNamedPropertyMapping(
+        &self,
+        name: PCWSTR,
+        index: *mut u32,
+        mapping: *mut u32,
+    ) -> HRESULT {
+        if index.is_null() || mapping.is_null() {
+            return E_INVALIDARG;
+        }
+        if pcwstr_eq(name, "Saturation") {
+            *index = 0;
+            *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            S_OK
+        } else {
+            E_INVALIDARG
+        }
+    }
+
+    unsafe fn GetPropertyCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        *count = 1;
+        S_OK
+    }
+
+    unsafe fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT {
+        if value.is_null() {
+            return E_INVALIDARG;
+        }
+        *value = std::ptr::null_mut();
+        match index {
+            0 => pv_to_raw(PropertyValue::CreateSingle(self.saturation), value),
+            _ => E_BOUNDS,
+        }
+    }
+
+    unsafe fn GetSource(&self, index: u32, source: *mut *mut c_void) -> HRESULT {
+        if source.is_null() {
+            return E_INVALIDARG;
+        }
+        *source = std::ptr::null_mut();
+        if index == 0 {
+            *source = self.source.clone().into_raw();
+            S_OK
+        } else {
+            E_BOUNDS
+        }
+    }
+
+    unsafe fn GetSourceCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        *count = 1;
+        S_OK
+    }
+}
+
+fn build_glass_sheen_brush(compositor: &Compositor, tint: WinRtColor) -> Option<CompositionBrush> {
+    let grad = compositor.CreateLinearGradientBrush().ok()?;
+    grad.SetMappingMode(CompositionMappingMode::Relative).ok()?;
+    grad.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
+    grad.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 }).ok()?;
+    let stops = grad.ColorStops().ok()?;
+
+    // 液态玻璃三段光学反射：顶部柔和镜面高光 → 中段清澈透明 → 底部微弱边缘折射
+    let top_r = ((tint.r as u16 + 255) / 2) as u8;
+    let top_g = ((tint.g as u16 + 255) / 2) as u8;
+    let top_b = ((tint.b as u16 + 255) / 2) as u8;
+
+    let s0 = compositor
+        .CreateColorGradientStopWithOffsetAndColor(
+            0.0,
+            UiColor {
+                A: 84,
+                R: top_r,
+                G: top_g,
+                B: top_b,
+            },
+        )
         .ok()?;
-    effect_brush.cast::<CompositionBrush>().ok()
+    let s1 = compositor
+        .CreateColorGradientStopWithOffsetAndColor(
+            0.34,
+            UiColor {
+                A: 18,
+                R: 255,
+                G: 255,
+                B: 255,
+            },
+        )
+        .ok()?;
+    let s2 = compositor
+        .CreateColorGradientStopWithOffsetAndColor(
+            0.72,
+            UiColor {
+                A: 6,
+                R: tint.r,
+                G: tint.g,
+                B: tint.b,
+            },
+        )
+        .ok()?;
+    let s3 = compositor
+        .CreateColorGradientStopWithOffsetAndColor(
+            1.0,
+            UiColor {
+                A: 34,
+                R: top_r,
+                G: top_g,
+                B: top_b,
+            },
+        )
+        .ok()?;
+
+    stops.Append(&s0).ok()?;
+    stops.Append(&s1).ok()?;
+    stops.Append(&s2).ok()?;
+    stops.Append(&s3).ok()?;
+    grad.cast::<CompositionBrush>().ok()
+}
+
+fn build_effect_brush(compositor: &Compositor, mode: BlurBrushMode) -> Option<CompositionBrush> {
+    match mode {
+        BlurBrushMode::GlassSheen { tint } => build_glass_sheen_brush(compositor, tint),
+        BlurBrushMode::Frosted { blur_amount, tint } => {
+            let backdrop = compositor.CreateBackdropBrush().ok()?;
+            let src_param =
+                CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop")).ok()?;
+            let src_param_iface: IGraphicsEffectSource = src_param.cast().ok()?;
+
+            let blur_eff: IGraphicsEffect = GaussianBlurEffect {
+                name: Mutex::new(HSTRING::from("BlurEffect")),
+                source: src_param_iface,
+                blur_amount,
+            }
+            .into();
+            let blur: IGraphicsEffectSource = blur_eff.cast().ok()?;
+
+            let flood_eff: IGraphicsEffect = FloodEffect {
+                name: Mutex::new(HSTRING::from("FloodEffect")),
+                color: tint,
+            }
+            .into();
+            let flood: IGraphicsEffectSource = flood_eff.cast().ok()?;
+
+            let composite: IGraphicsEffect = CompositeEffect {
+                name: Mutex::new(HSTRING::from("CompositeEffect")),
+                source0: blur,
+                source1: flood,
+            }
+            .into();
+
+            let factory = compositor.CreateEffectFactory(&composite).ok()?;
+            let effect_brush = factory.CreateBrush().ok()?;
+            effect_brush
+                .SetSourceParameter(&HSTRING::from("backdrop"), &backdrop)
+                .ok()?;
+            effect_brush.cast::<CompositionBrush>().ok()
+        }
+        BlurBrushMode::LiquidGlass { blur_amount, tint } => {
+            let backdrop = compositor.CreateBackdropBrush().ok()?;
+            let src_param =
+                CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop")).ok()?;
+            let src_param_iface: IGraphicsEffectSource = src_param.cast().ok()?;
+
+            // 液态玻璃采用更清澈的折射模糊 + 1.55x 色彩饱和度增强，呈现出饱满晶莹的光学厚玻璃观感
+            let crisp_blur = (blur_amount * 0.72).clamp(3.0, 32.0);
+            let blur_eff: IGraphicsEffect = GaussianBlurEffect {
+                name: Mutex::new(HSTRING::from("BlurEffect")),
+                source: src_param_iface,
+                blur_amount: crisp_blur,
+            }
+            .into();
+            let blur: IGraphicsEffectSource = blur_eff.cast().ok()?;
+
+            let sat_eff: IGraphicsEffect = SaturationEffect {
+                name: Mutex::new(HSTRING::from("SaturationEffect")),
+                source: blur,
+                saturation: 1.55,
+            }
+            .into();
+            let sat: IGraphicsEffectSource = sat_eff.cast().ok()?;
+
+            let flood_eff: IGraphicsEffect = FloodEffect {
+                name: Mutex::new(HSTRING::from("FloodEffect")),
+                color: tint,
+            }
+            .into();
+            let flood: IGraphicsEffectSource = flood_eff.cast().ok()?;
+
+            let composite: IGraphicsEffect = CompositeEffect {
+                name: Mutex::new(HSTRING::from("CompositeEffect")),
+                source0: sat,
+                source1: flood,
+            }
+            .into();
+
+            let factory = compositor.CreateEffectFactory(&composite).ok()?;
+            let effect_brush = factory.CreateBrush().ok()?;
+            effect_brush
+                .SetSourceParameter(&HSTRING::from("backdrop"), &backdrop)
+                .ok()?;
+            effect_brush.cast::<CompositionBrush>().ok()
+        }
+    }
 }
 
 // =============================================================================
@@ -446,7 +657,7 @@ struct BlurBrushCom {
     ref_count: AtomicU32,
     inner: Option<IInspectable>,
     compositor: Compositor,
-    params: Mutex<(f32, WinRtColor)>,
+    params: Mutex<BlurBrushMode>,
     connected: AtomicBool,
     applied: AtomicBool,
 }
@@ -603,8 +814,8 @@ unsafe fn apply_inner_composition_brush(obj: &BlurBrushCom) {
     let Ok(prot) = inner.cast::<IXamlCompositionBrushBaseProtected>() else {
         return;
     };
-    let (blur, tint) = *obj.params.lock().unwrap();
-    if let Some(comp_brush) = build_effect_brush(&obj.compositor, blur, tint) {
+    let mode = *obj.params.lock().unwrap();
+    if let Some(comp_brush) = build_effect_brush(&obj.compositor, mode) {
         if prot.put_CompositionBrush(comp_brush.as_raw()).is_ok() {
             obj.applied.store(true, Ordering::Release);
         }
@@ -640,7 +851,7 @@ unsafe impl Send for XamlBlurBrushHandle {}
 unsafe impl Sync for XamlBlurBrushHandle {}
 
 impl XamlBlurBrushHandle {
-    pub fn create(ui_elem: &IUIElement, blur_amount: f32, tint: WinRtColor) -> Option<Self> {
+    pub fn create(ui_elem: &IUIElement, mode: BlurBrushMode) -> Option<Self> {
         let visual = get_element_visual(ui_elem)?;
         let compositor = visual.Compositor().ok()?;
 
@@ -654,7 +865,7 @@ impl XamlBlurBrushHandle {
             ref_count: AtomicU32::new(1),
             inner: None,
             compositor,
-            params: Mutex::new((blur_amount, tint)),
+            params: Mutex::new(mode),
             connected: AtomicBool::new(false),
             applied: AtomicBool::new(false),
         });
@@ -700,15 +911,15 @@ impl XamlBlurBrushHandle {
         &self.brush
     }
 
-    pub fn update(&self, blur_amount: f32, tint: WinRtColor) {
+    pub fn update(&self, mode: BlurBrushMode) {
         unsafe {
             let obj = &*self.outer_raw;
             let changed = {
                 let mut params = obj.params.lock().unwrap();
-                if params.0 == blur_amount && params.1 == tint {
+                if *params == mode {
                     false
                 } else {
-                    *params = (blur_amount, tint);
+                    *params = mode;
                     true
                 }
             };

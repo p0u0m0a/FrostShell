@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "frost-shared"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "frost-shell"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "frost-shared",
  "windows",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "frost-tap"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "frost-shared",
  "windows",

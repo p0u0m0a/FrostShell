@@ -792,16 +792,22 @@ pub unsafe fn ui_element_remove_pointer_entered(ui_elem: &IUIElement, token: i64
     let _ = func(raw, token);
 }
 
-/// 在给定 Composition Visual 上启动丝滑的 GPU 硬件弹性跳动动画（Translation）
-pub fn start_bounce_animation(visual: &Visual, height_px: f32) {
+/// 按用户选择的动效类型在 GPU Composition Visual 上启动悬停动画：
+/// 0 = 弹性跳动 (Bounce)
+/// 1 = 果冻缩放 (DockZoom, macOS Dock 风格中心弹性放大 + 轻提)
+/// 2 = 轻盈上浮 (FloatLift, 丝滑缓动漂浮 + 微放)
+/// 3 = 趣味摇摆 (Wiggle, 灵动钟摆旋转 + 轻跃)
+pub fn start_icon_hover_animation(visual: &Visual, effect_code: u32, strength_px: f32) {
     let Ok(compositor) = visual.Compositor() else {
         return;
     };
-    let Ok(anim) = compositor.CreateVector3KeyFrameAnimation() else {
-        return;
-    };
+    let s = strength_px.clamp(3.0, 20.0);
+    let size = visual
+        .Size()
+        .ok()
+        .filter(|v| v.X > 4.0 && v.Y > 4.0)
+        .unwrap_or(Vector2 { X: 40.0, Y: 40.0 });
 
-    let h = -height_px.clamp(3.0, 20.0);
     let ease_out = compositor
         .CreateCubicBezierEasingFunction(Vector2 { X: 0.22, Y: 1.0 }, Vector2 { X: 0.36, Y: 1.0 })
         .ok();
@@ -815,57 +821,260 @@ pub fn start_bounce_animation(visual: &Visual, height_px: f32) {
         .CreateCubicBezierEasingFunction(Vector2 { X: 0.45, Y: 0.0 }, Vector2 { X: 0.55, Y: 1.0 })
         .ok();
 
-    let _ = anim.SetDuration(TimeSpan {
-        Duration: 420 * 10_000, // 420ms
-    });
-
-    let _ = anim.InsertKeyFrame(0.0, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
-    if let Some(ref e) = ease_out {
-        let _ = anim.InsertKeyFrameWithEasingFunction(0.30, Vector3 { X: 0.0, Y: h, Z: 0.0 }, e);
-    } else {
-        let _ = anim.InsertKeyFrame(0.30, Vector3 { X: 0.0, Y: h, Z: 0.0 });
-    }
-    if let Some(ref e) = ease_in {
-        let _ = anim.InsertKeyFrameWithEasingFunction(0.62, Vector3 { X: 0.0, Y: 1.4, Z: 0.0 }, e);
-    } else {
-        let _ = anim.InsertKeyFrame(0.62, Vector3 { X: 0.0, Y: 1.4, Z: 0.0 });
-    }
-    if let Some(ref e) = ease_out {
-        let _ = anim.InsertKeyFrameWithEasingFunction(
-            0.80,
-            Vector3 {
-                X: 0.0,
-                Y: h * 0.28,
+    match effect_code {
+        1 => {
+            // 果冻缩放（macOS Dock 弹性缩放 + 微提）
+            let _ = visual.SetCenterPoint(Vector3 {
+                X: size.X * 0.5,
+                Y: size.Y * 0.68,
                 Z: 0.0,
-            },
-            e,
-        );
-    } else {
-        let _ = anim.InsertKeyFrame(
-            0.80,
-            Vector3 {
-                X: 0.0,
-                Y: h * 0.28,
+            });
+            let peak = 1.0 + (0.09 + s * 0.016).clamp(0.12, 0.36);
+            if let Ok(anim) = compositor.CreateVector3KeyFrameAnimation() {
+                let _ = anim.SetDuration(TimeSpan {
+                    Duration: 460 * 10_000,
+                });
+                let _ = anim.InsertKeyFrame(0.0, Vector3 { X: 1.0, Y: 1.0, Z: 1.0 });
+                let k1 = Vector3 { X: peak, Y: peak, Z: 1.0 };
+                let k2 = Vector3 { X: 0.95, Y: 0.95, Z: 1.0 };
+                let k3 = Vector3 { X: 1.04, Y: 1.04, Z: 1.0 };
+                if let Some(ref e) = ease_out {
+                    let _ = anim.InsertKeyFrameWithEasingFunction(0.32, k1, e);
+                } else {
+                    let _ = anim.InsertKeyFrame(0.32, k1);
+                }
+                if let Some(ref e) = ease_io {
+                    let _ = anim.InsertKeyFrameWithEasingFunction(0.62, k2, e);
+                    let _ = anim.InsertKeyFrameWithEasingFunction(0.82, k3, e);
+                    let _ = anim.InsertKeyFrameWithEasingFunction(
+                        1.0,
+                        Vector3 { X: 1.0, Y: 1.0, Z: 1.0 },
+                        e,
+                    );
+                } else {
+                    let _ = anim.InsertKeyFrame(0.62, k2);
+                    let _ = anim.InsertKeyFrame(0.82, k3);
+                    let _ = anim.InsertKeyFrame(1.0, Vector3 { X: 1.0, Y: 1.0, Z: 1.0 });
+                }
+                let _ = visual.StartAnimation(&HSTRING::from("Scale"), &anim);
+            }
+            if let Ok(t_anim) = compositor.CreateVector3KeyFrameAnimation() {
+                let _ = t_anim.SetDuration(TimeSpan {
+                    Duration: 460 * 10_000,
+                });
+                let _ = t_anim.InsertKeyFrame(0.0, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
+                let lift = Vector3 {
+                    X: 0.0,
+                    Y: -s * 0.45,
+                    Z: 0.0,
+                };
+                if let Some(ref e) = ease_out {
+                    let _ = t_anim.InsertKeyFrameWithEasingFunction(0.32, lift, e);
+                } else {
+                    let _ = t_anim.InsertKeyFrame(0.32, lift);
+                }
+                if let Some(ref e) = ease_io {
+                    let _ = t_anim.InsertKeyFrameWithEasingFunction(
+                        1.0,
+                        Vector3 { X: 0.0, Y: 0.0, Z: 0.0 },
+                        e,
+                    );
+                } else {
+                    let _ = t_anim.InsertKeyFrame(1.0, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
+                }
+                let _ = visual.StartAnimation(&HSTRING::from("Translation"), &t_anim);
+            }
+        }
+        2 => {
+            // 轻盈上浮（柔和漂浮停顿 + 微放大）
+            let _ = visual.SetCenterPoint(Vector3 {
+                X: size.X * 0.5,
+                Y: size.Y * 0.5,
                 Z: 0.0,
-            },
-        );
+            });
+            if let Ok(t_anim) = compositor.CreateVector3KeyFrameAnimation() {
+                let _ = t_anim.SetDuration(TimeSpan {
+                    Duration: 540 * 10_000,
+                });
+                let _ = t_anim.InsertKeyFrame(0.0, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
+                let peak = Vector3 {
+                    X: 0.0,
+                    Y: -s,
+                    Z: 0.0,
+                };
+                if let Some(ref e) = ease_out {
+                    let _ = t_anim.InsertKeyFrameWithEasingFunction(0.34, peak, e);
+                } else {
+                    let _ = t_anim.InsertKeyFrame(0.34, peak);
+                }
+                if let Some(ref e) = ease_io {
+                    let _ = t_anim.InsertKeyFrameWithEasingFunction(
+                        0.58,
+                        Vector3 {
+                            X: 0.0,
+                            Y: -s * 0.92,
+                            Z: 0.0,
+                        },
+                        e,
+                    );
+                    let _ = t_anim.InsertKeyFrameWithEasingFunction(
+                        1.0,
+                        Vector3 { X: 0.0, Y: 0.0, Z: 0.0 },
+                        e,
+                    );
+                } else {
+                    let _ = t_anim.InsertKeyFrame(1.0, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
+                }
+                let _ = visual.StartAnimation(&HSTRING::from("Translation"), &t_anim);
+            }
+            if let Ok(s_anim) = compositor.CreateVector3KeyFrameAnimation() {
+                let _ = s_anim.SetDuration(TimeSpan {
+                    Duration: 540 * 10_000,
+                });
+                let sc = 1.0 + (s * 0.008).clamp(0.05, 0.14);
+                let _ = s_anim.InsertKeyFrame(0.0, Vector3 { X: 1.0, Y: 1.0, Z: 1.0 });
+                if let Some(ref e) = ease_out {
+                    let _ = s_anim.InsertKeyFrameWithEasingFunction(
+                        0.36,
+                        Vector3 { X: sc, Y: sc, Z: 1.0 },
+                        e,
+                    );
+                } else {
+                    let _ = s_anim.InsertKeyFrame(0.36, Vector3 { X: sc, Y: sc, Z: 1.0 });
+                }
+                if let Some(ref e) = ease_io {
+                    let _ = s_anim.InsertKeyFrameWithEasingFunction(
+                        1.0,
+                        Vector3 { X: 1.0, Y: 1.0, Z: 1.0 },
+                        e,
+                    );
+                } else {
+                    let _ = s_anim.InsertKeyFrame(1.0, Vector3 { X: 1.0, Y: 1.0, Z: 1.0 });
+                }
+                let _ = visual.StartAnimation(&HSTRING::from("Scale"), &s_anim);
+            }
+        }
+        3 => {
+            // 趣味摇摆（灵动钟摆微摇 + 轻跃）
+            let _ = visual.SetCenterPoint(Vector3 {
+                X: size.X * 0.5,
+                Y: size.Y * 0.5,
+                Z: 0.0,
+            });
+            let deg = (s * 1.45).clamp(6.0, 22.0);
+            if let Ok(r_anim) = compositor.CreateScalarKeyFrameAnimation() {
+                let _ = r_anim.SetDuration(TimeSpan {
+                    Duration: 480 * 10_000,
+                });
+                let _ = r_anim.InsertKeyFrame(0.0, 0.0);
+                if let Some(ref e) = ease_io {
+                    let _ = r_anim.InsertKeyFrameWithEasingFunction(0.18, -deg, e);
+                    let _ = r_anim.InsertKeyFrameWithEasingFunction(0.42, deg * 0.85, e);
+                    let _ = r_anim.InsertKeyFrameWithEasingFunction(0.66, -deg * 0.45, e);
+                    let _ = r_anim.InsertKeyFrameWithEasingFunction(0.84, deg * 0.20, e);
+                    let _ = r_anim.InsertKeyFrameWithEasingFunction(1.0, 0.0, e);
+                } else {
+                    let _ = r_anim.InsertKeyFrame(0.18, -deg);
+                    let _ = r_anim.InsertKeyFrame(0.42, deg * 0.85);
+                    let _ = r_anim.InsertKeyFrame(0.66, -deg * 0.45);
+                    let _ = r_anim.InsertKeyFrame(1.0, 0.0);
+                }
+                let _ = visual.StartAnimation(&HSTRING::from("RotationAngleInDegrees"), &r_anim);
+            }
+            if let Ok(t_anim) = compositor.CreateVector3KeyFrameAnimation() {
+                let _ = t_anim.SetDuration(TimeSpan {
+                    Duration: 420 * 10_000,
+                });
+                let _ = t_anim.InsertKeyFrame(0.0, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
+                let _ = t_anim.InsertKeyFrame(
+                    0.35,
+                    Vector3 {
+                        X: 0.0,
+                        Y: -s * 0.38,
+                        Z: 0.0,
+                    },
+                );
+                let _ = t_anim.InsertKeyFrame(1.0, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
+                let _ = visual.StartAnimation(&HSTRING::from("Translation"), &t_anim);
+            }
+        }
+        _ => {
+            // 默认 0：经典弹性跳动（Translation.Y 双回弹）
+            let Ok(anim) = compositor.CreateVector3KeyFrameAnimation() else {
+                return;
+            };
+            let h = -s;
+            let _ = anim.SetDuration(TimeSpan {
+                Duration: 420 * 10_000,
+            });
+            let _ = anim.InsertKeyFrame(0.0, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
+            if let Some(ref e) = ease_out {
+                let _ =
+                    anim.InsertKeyFrameWithEasingFunction(0.30, Vector3 { X: 0.0, Y: h, Z: 0.0 }, e);
+            } else {
+                let _ = anim.InsertKeyFrame(0.30, Vector3 { X: 0.0, Y: h, Z: 0.0 });
+            }
+            if let Some(ref e) = ease_in {
+                let _ = anim.InsertKeyFrameWithEasingFunction(
+                    0.62,
+                    Vector3 {
+                        X: 0.0,
+                        Y: 1.4,
+                        Z: 0.0,
+                    },
+                    e,
+                );
+            } else {
+                let _ = anim.InsertKeyFrame(0.62, Vector3 { X: 0.0, Y: 1.4, Z: 0.0 });
+            }
+            if let Some(ref e) = ease_out {
+                let _ = anim.InsertKeyFrameWithEasingFunction(
+                    0.80,
+                    Vector3 {
+                        X: 0.0,
+                        Y: h * 0.28,
+                        Z: 0.0,
+                    },
+                    e,
+                );
+            } else {
+                let _ = anim.InsertKeyFrame(
+                    0.80,
+                    Vector3 {
+                        X: 0.0,
+                        Y: h * 0.28,
+                        Z: 0.0,
+                    },
+                );
+            }
+            if let Some(ref e) = ease_io {
+                let _ = anim.InsertKeyFrameWithEasingFunction(
+                    1.0,
+                    Vector3 { X: 0.0, Y: 0.0, Z: 0.0 },
+                    e,
+                );
+            } else {
+                let _ = anim.InsertKeyFrame(1.0, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
+            }
+            let _ = visual.StartAnimation(&HSTRING::from("Translation"), &anim);
+        }
     }
-    if let Some(ref e) = ease_io {
-        let _ = anim.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 }, e);
-    } else {
-        let _ = anim.InsertKeyFrame(1.0, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
-    }
-
-    let prop = HSTRING::from("Translation");
-    let _ = visual.StartAnimation(&prop, &anim);
 }
 
-pub fn stop_bounce_animation(visual: &Visual) {
-    let prop = HSTRING::from("Translation");
-    let _ = visual.StopAnimation(&prop);
+pub fn stop_icon_animations(visual: &Visual) {
+    let prop_t = HSTRING::from("Translation");
+    let _ = visual.StopAnimation(&prop_t);
     if let Ok(props) = visual.Properties() {
-        let _ = props.InsertVector3(&prop, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
+        let _ = props.InsertVector3(&prop_t, Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
     }
+    let _ = visual.StopAnimation(&HSTRING::from("Scale"));
+    let _ = visual.SetScale(Vector3 {
+        X: 1.0,
+        Y: 1.0,
+        Z: 1.0,
+    });
+    let _ = visual.StopAnimation(&HSTRING::from("RotationAngleInDegrees"));
+    let _ = visual.SetRotationAngleInDegrees(0.0);
 }
 
 pub fn create_solid_color_brush(color: WinRtColor) -> Option<ISolidColorBrush> {

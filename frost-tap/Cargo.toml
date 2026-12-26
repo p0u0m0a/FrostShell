@@ -13,8 +13,10 @@ frost-shared = { path = "../frost-shared" }
 windows = { version = "0.58", features = [
     "implement",
     "Foundation",
+    "Foundation_Collections",
     "Foundation_Numerics",
     "Graphics_Effects",
+    "UI",
     "UI_Composition",
     "UI_Core",
     "Win32_Foundation",

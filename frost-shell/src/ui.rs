@@ -14,7 +14,8 @@ use crate::taskbar::{
 };
 use frost_shared::{
     to_wide_null, AppConfig, Appearance, FlyoutConfigs, FlyoutKind, FlyoutRule, SceneKind,
-    SharedStateChannel, TaskbarStyle, SHM_VERSION, XAML_BG_HIDE, XAML_BG_RESTORE, XAML_BG_SOLID,
+    SharedStateChannel, TaskbarStyle, SHM_VERSION, XAML_BG_HIDE, XAML_BG_LIQUID_GLASS,
+    XAML_BG_RESTORE, XAML_BG_SOLID,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -73,6 +74,7 @@ const IDM_STYLE_ACRYLIC: usize = 2011;
 const IDM_STYLE_BLUR: usize = 2012;
 const IDM_STYLE_OPAQUE: usize = 2013;
 const IDM_STYLE_NORMAL: usize = 2014;
+const IDM_STYLE_LIQUID_GLASS: usize = 2015;
 const IDM_TOGGLE_DYNAMIC: usize = 2030;
 const IDM_TOGGLE_BOUNCE: usize = 2032;
 const IDM_TOGGLE_FLY_OVERFLOW: usize = 2033;
@@ -525,6 +527,7 @@ impl AppRuntime {
                 TaskbarStyle::Clear | TaskbarStyle::Blur | TaskbarStyle::Acrylic => {
                     (XAML_BG_HIDE, !app.show_line)
                 }
+                TaskbarStyle::LiquidGlass => (XAML_BG_LIQUID_GLASS, !app.show_line),
                 TaskbarStyle::Opaque => (XAML_BG_SOLID, !app.show_line),
             };
             let flyout_specs = self.config.flyouts.to_wire_specs(is_system_light_theme());
@@ -533,6 +536,7 @@ impl AppRuntime {
                 app.color,
                 hide_border,
                 self.config.icon_bounce_enabled,
+                self.config.icon_hover_effect.to_wire_code(),
                 self.config.icon_bounce_height,
                 flyout_specs,
             );
@@ -598,6 +602,11 @@ impl AppRuntime {
                 IDM_STYLE_BLUR,
                 "桌面样式：毛玻璃模糊",
                 style == TaskbarStyle::Blur,
+            );
+            append(
+                IDM_STYLE_LIQUID_GLASS,
+                "桌面样式：液态玻璃",
+                style == TaskbarStyle::LiquidGlass,
             );
             append(
                 IDM_STYLE_OPAQUE,
@@ -674,6 +683,16 @@ impl AppRuntime {
                     app.color = ((app.alpha() as u32) << 24) | default_rgb;
                 }
             }
+            TaskbarStyle::LiquidGlass => {
+                let glass_rgb: u32 = if light { 0x00F0_F8FF } else { 0x00CF_E6FF };
+                if app.alpha() == 0 {
+                    app.set_alpha(if light { 42 } else { 34 });
+                }
+                if (app.color & 0x00FF_FFFF) == 0 {
+                    app.color = ((app.alpha() as u32) << 24) | glass_rgb;
+                }
+                app.show_line = true;
+            }
             TaskbarStyle::Opaque => {
                 if app.alpha() == 0 {
                     app.set_alpha(0xDC);
@@ -696,6 +715,15 @@ impl AppRuntime {
                 }
                 if (rule.color & 0x00FF_FFFF) == 0 {
                     rule.color = ((rule.alpha() as u32) << 24) | default_rgb;
+                }
+            }
+            TaskbarStyle::LiquidGlass => {
+                let glass_rgb: u32 = if light { 0x00F0_F8FF } else { 0x00D2_E8FF };
+                if rule.alpha() == 0 {
+                    rule.set_alpha(if light { 38 } else { 32 });
+                }
+                if (rule.color & 0x00FF_FFFF) == 0 {
+                    rule.color = ((rule.alpha() as u32) << 24) | glass_rgb;
                 }
             }
             TaskbarStyle::Opaque => {
@@ -728,6 +756,13 @@ impl AppRuntime {
             }
             IDM_STYLE_BLUR => {
                 self.config.desktop.style = TaskbarStyle::Blur;
+                Self::ensure_sensible_color_for_style(&mut self.config.desktop);
+                self.save_config();
+                self.apply_taskbar_tick();
+                self.invalidate_settings();
+            }
+            IDM_STYLE_LIQUID_GLASS => {
+                self.config.desktop.style = TaskbarStyle::LiquidGlass;
                 Self::ensure_sensible_color_for_style(&mut self.config.desktop);
                 self.save_config();
                 self.apply_taskbar_tick();
@@ -1092,6 +1127,13 @@ impl AppRuntime {
                 self.apply_taskbar_tick();
                 self.invalidate_settings();
             }
+            HitAction::IconHoverEffectChip(eff) => {
+                self.config.icon_hover_effect = eff;
+                self.save_config();
+                self.apply_taskbar_tick();
+                self.set_toast(format!("✓ 图标悬停动效已切换为「{}」", eff.display_name()));
+                self.invalidate_settings();
+            }
             HitAction::DynamicEnableToggle => {
                 self.config.dynamic_rules_enabled = !self.config.dynamic_rules_enabled;
                 self.save_config();
@@ -1167,10 +1209,17 @@ impl AppRuntime {
         if app.alpha() == 0
             && matches!(
                 app.style,
-                TaskbarStyle::Acrylic | TaskbarStyle::Blur | TaskbarStyle::Opaque
+                TaskbarStyle::Acrylic
+                    | TaskbarStyle::LiquidGlass
+                    | TaskbarStyle::Blur
+                    | TaskbarStyle::Opaque
             )
         {
-            app.set_alpha(140);
+            app.set_alpha(if app.style == TaskbarStyle::LiquidGlass {
+                42
+            } else {
+                140
+            });
         }
         self.config.set_scene_appearance(scene, enabled, app);
         self.save_config();
@@ -1201,10 +1250,15 @@ impl AppRuntime {
         let mut rule = self.config.flyouts.get(kind);
         rule.set_rgb_from_colorref(colorref);
         if rule.alpha() == 0
-            && matches!(rule.style, TaskbarStyle::Acrylic | TaskbarStyle::Opaque)
+            && matches!(
+                rule.style,
+                TaskbarStyle::Acrylic | TaskbarStyle::LiquidGlass | TaskbarStyle::Opaque
+            )
         {
             rule.set_alpha(if rule.style == TaskbarStyle::Opaque {
                 210
+            } else if rule.style == TaskbarStyle::LiquidGlass {
+                38
             } else {
                 80
             });

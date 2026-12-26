@@ -11,14 +11,14 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{CreateEventW, OpenEventW, SetEvent, EVENT_ALL_ACCESS};
 
-/// FrostShell TAP COM 类唯一标识 v5: {CF9F03B2-AE6D-C8E4-9FB7-6DA4FE870365}
-pub const TAP_CLSID: GUID = GUID::from_u128(0xcf9f03b2_ae6d_c8e4_9fb7_6da4fe870365);
+/// FrostShell TAP COM 类唯一标识 v6: {D0A014C3-BF7E-D9F5-A0C8-7EB5FF981476}
+pub const TAP_CLSID: GUID = GUID::from_u128(0xd0a014c3_bf7e_d9f5_a0c8_7eb5ff981476);
 
 pub const SHM_MAGIC: u32 = 0x4652_5354; // "FRST"
-pub const SHM_VERSION: u32 = 5;
+pub const SHM_VERSION: u32 = 6;
 
-pub const SHM_NAME_STR: &str = "Local\\FrostShellState_v5";
-pub const EVENT_NAME_STR: &str = "Local\\FrostShellEvent_v5";
+pub const SHM_NAME_STR: &str = "Local\\FrostShellState_v6";
+pub const EVENT_NAME_STR: &str = "Local\\FrostShellEvent_v6";
 pub const FLYOUT_STATE_FILENAME: &str = "frostshell_state.bin";
 
 /// 5 大系统弹出面板数量与独立位掩码
@@ -49,6 +49,13 @@ pub const FLYOUT_STYLE_CLEAR: u32 = 1;
 pub const FLYOUT_STYLE_BLUR: u32 = 2;
 pub const FLYOUT_STYLE_ACRYLIC: u32 = 3;
 pub const FLYOUT_STYLE_OPAQUE: u32 = 4;
+pub const FLYOUT_STYLE_LIQUID_GLASS: u32 = 5;
+
+/// 图标悬停动效线协议码
+pub const ICON_EFFECT_BOUNCE: u32 = 0;
+pub const ICON_EFFECT_DOCK_ZOOM: u32 = 1;
+pub const ICON_EFFECT_FLOAT_LIFT: u32 = 2;
+pub const ICON_EFFECT_WIGGLE: u32 = 3;
 
 /// 单个系统面板的跨进程紧凑视觉描述（8 字节）
 #[repr(C)]
@@ -77,6 +84,7 @@ impl FlyoutPanelSpec {
             TaskbarStyle::Clear => FLYOUT_STYLE_CLEAR,
             TaskbarStyle::Blur => FLYOUT_STYLE_BLUR,
             TaskbarStyle::Acrylic => FLYOUT_STYLE_ACRYLIC,
+            TaskbarStyle::LiquidGlass => FLYOUT_STYLE_LIQUID_GLASS,
             TaskbarStyle::Opaque => FLYOUT_STYLE_OPAQUE,
         };
         let blur = blur_radius.clamp(4, 40) as u32;
@@ -110,10 +118,11 @@ pub fn panels_active_mask(panels: &[FlyoutPanelSpec; FLYOUT_COUNT]) -> u32 {
 }
 
 /// Win11 XAML BackgroundFill 渲染模式
-pub const XAML_BG_RESTORE: u32 = 0; // 系统原色：恢复原始 Brush 与不透明度 1.0
-pub const XAML_BG_HIDE: u32 = 1;    // 隐藏 BackgroundFill（完全透明 / Blur / Acrylic 由底层 WCA 渲染）
-pub const XAML_BG_ACRYLIC: u32 = 2; // 预留：原生 XAML AcrylicBrush
-pub const XAML_BG_SOLID: u32 = 3;   // 原生 Win11 XAML SolidColorBrush（精确 ARGB 纯色/半透明）
+pub const XAML_BG_RESTORE: u32 = 0;      // 系统原色：恢复原始 Brush 与不透明度 1.0
+pub const XAML_BG_HIDE: u32 = 1;         // 隐藏 BackgroundFill（完全透明 / Blur / Acrylic 由底层 WCA 渲染）
+pub const XAML_BG_ACRYLIC: u32 = 2;      // 预留：原生 XAML AcrylicBrush
+pub const XAML_BG_SOLID: u32 = 3;        // 原生 Win11 XAML SolidColorBrush（精确 ARGB 纯色/半透明）
+pub const XAML_BG_LIQUID_GLASS: u32 = 4; // 液态玻璃：WCA 模糊底 + XAML 顶部镜面高光反射 + 晶透高亮边线
 
 /// 供 AppContainer 宿主（开始菜单/搜索/输入法/控制中心等）跨沙箱只读同步的轻量状态文件结构（72 字节，8 字节对齐）
 #[repr(C)]
@@ -194,6 +203,7 @@ pub struct TapSharedState {
     pub hide_border: AtomicU32,
     pub tint_argb: AtomicU32,
     pub icon_bounce_enabled: AtomicU32,
+    pub icon_hover_effect: AtomicU32,
     pub icon_bounce_height: AtomicU32,
     pub flyout_mask: AtomicU32,
     pub flyout_mode_blur: [AtomicU32; FLYOUT_COUNT],
@@ -217,6 +227,7 @@ impl TapSharedState {
         self.hide_border.store(0, Ordering::Release);
         self.tint_argb.store(0, Ordering::Release);
         self.icon_bounce_enabled.store(1, Ordering::Release);
+        self.icon_hover_effect.store(ICON_EFFECT_BOUNCE, Ordering::Release);
         self.icon_bounce_height.store(8, Ordering::Release);
         self.flyout_mask.store(0, Ordering::Release);
         for i in 0..FLYOUT_COUNT {
@@ -332,6 +343,7 @@ impl SharedStateChannel {
         tint_argb: u32,
         hide_border: bool,
         icon_bounce_enabled: bool,
+        icon_hover_effect: u32,
         icon_bounce_height: i32,
         flyout_panels: [FlyoutPanelSpec; FLYOUT_COUNT],
     ) {
@@ -346,6 +358,7 @@ impl SharedStateChannel {
         let prev_line = s.hide_border.swap(hline, Ordering::AcqRel);
         let prev_mask = s.flyout_mask.swap(fly_mask, Ordering::AcqRel);
         s.icon_bounce_enabled.store(bounce_on, Ordering::Release);
+        s.icon_hover_effect.store(icon_hover_effect, Ordering::Release);
         s.icon_bounce_height.store(bounce_h, Ordering::Release);
 
         let mut any_panel_changed = false;

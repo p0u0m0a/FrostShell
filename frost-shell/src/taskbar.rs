@@ -233,9 +233,10 @@ pub fn apply_composition(hwnd: HWND, appearance: Appearance, win11_xaml_active: 
                 }
             }
         }
-        TaskbarStyle::Acrylic => {
+        TaskbarStyle::Acrylic | TaskbarStyle::LiquidGlass => {
             // WCA Acrylic 在 alpha == 0 时会被 DWM 关闭，保底为 1；
             // AccentFlags 必须为 0，确保 Win11 24H2/26H2 正确平滑混合颜色与不透明度且失焦不降级。
+            // 液态玻璃模式由底层 WCA 提供通透背景模糊，表层再由 XAML 叠加镜面高光反射与晶透边线。
             let mut color = appearance.to_abgr();
             if (color >> 24) == 0 {
                 color |= 0x0100_0000;
@@ -303,7 +304,10 @@ pub fn force_reapply_composition(hwnd: HWND, mut appearance: Appearance, win11_x
         }
         return;
     }
-    if matches!(appearance.style, TaskbarStyle::Blur | TaskbarStyle::Acrylic) {
+    if matches!(
+        appearance.style,
+        TaskbarStyle::Blur | TaskbarStyle::Acrylic | TaskbarStyle::LiquidGlass
+    ) {
         if appearance.style == TaskbarStyle::Blur && win11_xaml_active {
             let base = if is_system_light_theme() {
                 0x01_F3_F3_F2

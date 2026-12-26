@@ -3,14 +3,15 @@
 mod blur_brush;
 mod xaml_om;
 
-use blur_brush::XamlBlurBrushHandle;
+use blur_brush::{BlurBrushMode, XamlBlurBrushHandle};
 
 use frost_shared::{
     flyout_flag_to_index, FlyoutPanelSpec, FlyoutStateSnapshot, SharedStateChannel, FLYOUT_COUNT,
     FLYOUT_FLAG_CONTROL_CENTER, FLYOUT_FLAG_INPUT_SWITCHER, FLYOUT_FLAG_NOTIFICATIONS,
     FLYOUT_FLAG_OVERFLOW, FLYOUT_FLAG_START_MENU, FLYOUT_STATE_FILENAME, FLYOUT_STYLE_ACRYLIC,
-    FLYOUT_STYLE_BLUR, FLYOUT_STYLE_CLEAR, FLYOUT_STYLE_NORMAL, FLYOUT_STYLE_OPAQUE, SHM_VERSION,
-    TAP_CLSID, XAML_BG_ACRYLIC, XAML_BG_HIDE, XAML_BG_RESTORE, XAML_BG_SOLID,
+    FLYOUT_STYLE_BLUR, FLYOUT_STYLE_CLEAR, FLYOUT_STYLE_LIQUID_GLASS, FLYOUT_STYLE_NORMAL,
+    FLYOUT_STYLE_OPAQUE, SHM_VERSION, TAP_CLSID, XAML_BG_ACRYLIC, XAML_BG_HIDE,
+    XAML_BG_LIQUID_GLASS, XAML_BG_RESTORE, XAML_BG_SOLID,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -34,14 +35,14 @@ use windows::Win32::System::Threading::{
 };
 use xaml_om::{
     create_acrylic_brush, create_solid_color_brush, extract_acrylic_brush, get_element_visual,
-    get_runtime_class_name, set_is_translation_enabled, start_bounce_animation,
-    stop_bounce_animation, ui_element_add_pointer_entered, ui_element_remove_pointer_entered,
+    get_runtime_class_name, set_is_translation_enabled, start_icon_hover_animation,
+    stop_icon_animations, ui_element_add_pointer_entered, ui_element_remove_pointer_entered,
     update_acrylic_brush, vth_get_child, vth_get_children_count, vth_get_parent, AnyAcrylicBrush,
-    BgTarget, IAcrylicBrush, IBrush, IDependencyObject, IPointerEventHandler,
+    BgTarget, IAcrylicBrush, IBorder, IBrush, IDependencyObject, IPointerEventHandler,
     IPointerEventHandler_Impl, IShape, ISolidColorBrush, IUIElement, IVisualTreeService,
     IVisualTreeServiceCallback, IVisualTreeServiceCallback2, IVisualTreeServiceCallback2_Impl,
-    IVisualTreeServiceCallback_Impl, IXamlDiagnostics, ParentChildRelation, VisualElement,
-    WinRtColor, VISUAL_MUTATION_REMOVE,
+    IVisualTreeServiceCallback_Impl, IXamlDiagnostics, ParentChildRelation, Thickness,
+    VisualElement, WinRtColor, VISUAL_MUTATION_REMOVE,
 };
 
 static DLL_LOCK_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -181,6 +182,8 @@ struct CachedBrushes {
     acrylic: Option<IAcrylicBrush>,
     solid: Option<ISolidColorBrush>,
     transparent: Option<ISolidColorBrush>,
+    glass_sheen: Option<XamlBlurBrushHandle>,
+    glass_rim: Option<ISolidColorBrush>,
 }
 
 unsafe impl Send for TrackedElement {}
@@ -204,6 +207,38 @@ impl TrackedElement {
         let _guard = ReentryGuard(&self.applying);
 
         if self.is_border {
+            if desired.bg_mode == XAML_BG_LIQUID_GLASS {
+                // 液态玻璃模式：为任务栏顶部边缘赋予晶莹剔透的白色镜面高光线
+                if let Some(ref shape) = self.shape {
+                    let rim_opt = {
+                        let mut cache = self.brushes.lock().unwrap();
+                        if cache.glass_rim.is_none() {
+                            cache.glass_rim = create_solid_color_brush(WinRtColor {
+                                a: 185,
+                                r: 255,
+                                g: 255,
+                                b: 255,
+                            });
+                        }
+                        cache
+                            .glass_rim
+                            .as_ref()
+                            .and_then(|s| s.cast::<IBrush>().ok())
+                    };
+                    if let Some(brush) = rim_opt {
+                        unsafe {
+                            let _ = shape.put_Fill(brush.as_raw());
+                        }
+                    }
+                }
+                self.set_opacity(if desired.hide_border { 0.0 } else { 1.0 });
+                return;
+            }
+            if let (Some(ref shape), Some(ref orig)) = (&self.shape, &self.original_fill) {
+                unsafe {
+                    let _ = shape.put_Fill(orig.as_raw());
+                }
+            }
             let opacity = if desired.hide_border { 0.0 } else { 1.0 };
             self.set_opacity(opacity);
             return;
@@ -268,6 +303,31 @@ impl TrackedElement {
                 }
                 self.set_opacity(0.0);
             }
+            XAML_BG_LIQUID_GLASS => {
+                // 液态玻璃：底层 WCA 渲染稳固背景模糊，XAML 表层叠加顶部镜面高光反射渐变层
+                if let Some(ref shape) = self.shape {
+                    let mode = BlurBrushMode::GlassSheen {
+                        tint: WinRtColor::from_argb(desired.tint_argb),
+                    };
+                    let brush_opt = {
+                        let mut cache = self.brushes.lock().unwrap();
+                        if let Some(ref handle) = cache.glass_sheen {
+                            handle.update(mode);
+                        } else {
+                            cache.glass_sheen = XamlBlurBrushHandle::create(&self.ui_elem, mode);
+                        }
+                        cache.glass_sheen.as_ref().map(|h| h.brush().clone())
+                    };
+                    if let Some(brush) = brush_opt {
+                        unsafe {
+                            let _ = shape.put_Fill(brush.as_raw());
+                        }
+                        self.set_opacity(1.0);
+                        return;
+                    }
+                }
+                self.set_opacity(0.0);
+            }
             XAML_BG_SOLID => {
                 if let Some(ref shape) = self.shape {
                     let color = WinRtColor::from_argb(desired.tint_argb);
@@ -318,11 +378,16 @@ struct TrackedFlyoutTarget {
     ui_elem: IUIElement,
     orig_opacity: f64,
     bg_target: Option<BgTarget>,
+    border_iface: Option<IBorder>,
     orig_bg: Mutex<Option<IBrush>>,
+    orig_border_brush: Mutex<Option<IBrush>>,
+    orig_border_thickness: Option<Thickness>,
+    border_modified: AtomicBool,
     dispatcher: CoreDispatcher,
     cached_blur: Mutex<Option<XamlBlurBrushHandle>>,
     cached_transparent: Mutex<Option<ISolidColorBrush>>,
     cached_solid: Mutex<Option<ISolidColorBrush>>,
+    cached_rim: Mutex<Option<ISolidColorBrush>>,
     applying: AtomicBool,
 }
 
@@ -382,6 +447,61 @@ impl TrackedFlyoutTarget {
         cache.as_ref().and_then(|s| s.cast::<IBrush>().ok())
     }
 
+    fn apply_glass_rim(&self, enable: bool, tint_argb: u32) {
+        let Some(ref border) = self.border_iface else {
+            return;
+        };
+        if enable {
+            // 根据用户底色亮度自适应高光边框浓度（浅底晶透强高光，深底克制柔高光）
+            let r = ((tint_argb >> 16) & 0xFF) as u32;
+            let g = ((tint_argb >> 8) & 0xFF) as u32;
+            let b = (tint_argb & 0xFF) as u32;
+            let luma = (r * 3 + g * 6 + b) / 10;
+            let rim_alpha = if luma >= 128 { 172 } else { 105 };
+            let rim_color = WinRtColor {
+                a: rim_alpha,
+                r: 255,
+                g: 255,
+                b: 255,
+            };
+            let brush_opt = {
+                let mut cache = self.cached_rim.lock().unwrap();
+                if let Some(ref s) = *cache {
+                    unsafe {
+                        let _ = s.put_Color(rim_color);
+                    }
+                } else {
+                    *cache = create_solid_color_brush(rim_color);
+                }
+                cache.as_ref().and_then(|s| s.cast::<IBrush>().ok())
+            };
+            if let Some(b) = brush_opt {
+                unsafe {
+                    let _ = border.put_BorderBrush(b.as_raw());
+                    let _ = border.put_BorderThickness(Thickness {
+                        left: 1.0,
+                        top: 1.0,
+                        right: 1.0,
+                        bottom: 1.0,
+                    });
+                }
+                self.border_modified.store(true, Ordering::Release);
+            }
+        } else if self.border_modified.swap(false, Ordering::AcqRel) {
+            let orig_b = self.orig_border_brush.lock().ok().and_then(|g| g.clone());
+            unsafe {
+                let raw = orig_b
+                    .as_ref()
+                    .map(|b| b.as_raw())
+                    .unwrap_or(std::ptr::null_mut());
+                let _ = border.put_BorderBrush(raw);
+                if let Some(th) = self.orig_border_thickness {
+                    let _ = border.put_BorderThickness(th);
+                }
+            }
+        }
+    }
+
     fn apply(&self, spec: FlyoutPanelSpec) {
         if self.applying.swap(true, Ordering::AcqRel) {
             return;
@@ -419,12 +539,14 @@ impl TrackedFlyoutTarget {
                 };
                 match style {
                     FLYOUT_STYLE_NORMAL => {
+                        self.apply_glass_rim(false, 0);
                         let orig = self.orig_bg.lock().ok().and_then(|g| g.clone());
                         unsafe {
                             target.put_background(orig.as_ref());
                         }
                     }
                     FLYOUT_STYLE_CLEAR => {
+                        self.apply_glass_rim(false, 0);
                         self.maybe_capture_lazy_orig_bg(target);
                         if let Some(b) = self.get_or_create_transparent() {
                             unsafe {
@@ -433,15 +555,18 @@ impl TrackedFlyoutTarget {
                         }
                     }
                     FLYOUT_STYLE_BLUR | FLYOUT_STYLE_ACRYLIC => {
+                        self.apply_glass_rim(false, 0);
                         self.maybe_capture_lazy_orig_bg(target);
-                        let blur = spec.blur_radius();
-                        let tint = WinRtColor::from_argb(spec.argb);
+                        let mode = BlurBrushMode::Frosted {
+                            blur_amount: spec.blur_radius(),
+                            tint: WinRtColor::from_argb(spec.argb),
+                        };
                         let brush_opt = {
                             let mut cache = self.cached_blur.lock().unwrap();
                             if let Some(ref blur_handle) = *cache {
-                                blur_handle.update(blur, tint);
+                                blur_handle.update(mode);
                             } else {
-                                *cache = XamlBlurBrushHandle::create(&self.ui_elem, blur, tint);
+                                *cache = XamlBlurBrushHandle::create(&self.ui_elem, mode);
                             }
                             cache.as_ref().map(|h| h.brush().clone())
                         };
@@ -451,7 +576,30 @@ impl TrackedFlyoutTarget {
                             }
                         }
                     }
+                    FLYOUT_STYLE_LIQUID_GLASS => {
+                        self.maybe_capture_lazy_orig_bg(target);
+                        let mode = BlurBrushMode::LiquidGlass {
+                            blur_amount: spec.blur_radius(),
+                            tint: WinRtColor::from_argb(spec.argb),
+                        };
+                        let brush_opt = {
+                            let mut cache = self.cached_blur.lock().unwrap();
+                            if let Some(ref blur_handle) = *cache {
+                                blur_handle.update(mode);
+                            } else {
+                                *cache = XamlBlurBrushHandle::create(&self.ui_elem, mode);
+                            }
+                            cache.as_ref().map(|h| h.brush().clone())
+                        };
+                        if let Some(b) = brush_opt {
+                            unsafe {
+                                target.put_background(Some(&b));
+                            }
+                        }
+                        self.apply_glass_rim(true, spec.argb);
+                    }
                     FLYOUT_STYLE_OPAQUE => {
+                        self.apply_glass_rim(false, 0);
                         self.maybe_capture_lazy_orig_bg(target);
                         let color = WinRtColor::from_argb(spec.argb);
                         let brush_opt = {
@@ -514,7 +662,7 @@ impl TrackedFlyoutBrush {
                 self.acrylic.put_tint_opacity(0.05);
                 self.acrylic.set_luminosity(Some(0.03));
             }
-            FLYOUT_STYLE_ACRYLIC => {
+            FLYOUT_STYLE_ACRYLIC | FLYOUT_STYLE_LIQUID_GLASS => {
                 let c = WinRtColor::from_argb(spec.argb | 0xFF00_0000);
                 let op = (((spec.argb >> 24) & 0xFF) as f64 / 255.0).clamp(0.0, 1.0);
                 self.acrylic.put_always_use_fallback(false);
@@ -551,7 +699,7 @@ impl TrackedIcon {
         unsafe {
             ui_element_remove_pointer_entered(&self.ui_elem, self.enter_token);
         }
-        stop_bounce_animation(&self.visual);
+        stop_icon_animations(&self.visual);
     }
 }
 
@@ -588,8 +736,9 @@ impl IPointerEventHandler_Impl for IconHoverHandler_Impl {
             *last = Some(now);
         }
 
+        let effect_code = s.icon_hover_effect.load(Ordering::Acquire);
         let height = s.icon_bounce_height.load(Ordering::Acquire).clamp(3, 16) as f32;
-        start_bounce_animation(&self.visual, height);
+        start_icon_hover_animation(&self.visual, effect_code, height);
         S_OK
     }
 }
@@ -1299,6 +1448,33 @@ unsafe fn attach_flyout_target(
     };
     let orig_bg = bg_target.as_ref().and_then(|t| t.get_background());
 
+    let border_iface = if role == FlyoutRole::BlurBackground {
+        inspectable.cast::<IBorder>().ok()
+    } else {
+        None
+    };
+    let orig_border_brush = border_iface.as_ref().and_then(|b| {
+        let mut out: Option<IBrush> = None;
+        if b.get_BorderBrush(&mut out).is_ok() {
+            out
+        } else {
+            None
+        }
+    });
+    let orig_border_thickness = border_iface.as_ref().and_then(|b| {
+        let mut th = Thickness {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        if b.get_BorderThickness(&mut th).is_ok() {
+            Some(th)
+        } else {
+            None
+        }
+    });
+
     let tracked = Arc::new(TrackedFlyoutTarget {
         handle: AtomicU64::new(handle_key),
         elem_key,
@@ -1307,11 +1483,16 @@ unsafe fn attach_flyout_target(
         ui_elem,
         orig_opacity,
         bg_target,
+        border_iface,
         orig_bg: Mutex::new(orig_bg),
+        orig_border_brush: Mutex::new(orig_border_brush),
+        orig_border_thickness,
+        border_modified: AtomicBool::new(false),
         dispatcher,
         cached_blur: Mutex::new(None),
         cached_transparent: Mutex::new(None),
         cached_solid: Mutex::new(None),
+        cached_rim: Mutex::new(None),
         applying: AtomicBool::new(false),
     });
 

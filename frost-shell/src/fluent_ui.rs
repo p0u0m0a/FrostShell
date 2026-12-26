@@ -1,5 +1,5 @@
 use frost_shared::{
-    to_wide_null, AppConfig, FlyoutKind, SceneKind, TaskbarStyle,
+    to_wide_null, AppConfig, FlyoutKind, IconHoverEffect, SceneKind, TaskbarStyle,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
@@ -60,6 +60,7 @@ pub enum HitAction {
     FlyoutColorPick,
     FlyoutColorPreset(u32),
     BounceEnableToggle,
+    IconHoverEffectChip(IconHoverEffect),
     DynamicEnableToggle,
     AutostartToggle,
     Slider(SliderId),
@@ -1161,7 +1162,7 @@ fn draw_all(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<HitRegion
         39,
         112,
         16,
-        "霜壳 · v1.3.0",
+        "霜壳 · v1.4.0",
         t.text_secondary,
         FontKind::Small,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -1440,6 +1441,7 @@ fn style_short_label(st: TaskbarStyle) -> &'static str {
         TaskbarStyle::Clear => "完全透明",
         TaskbarStyle::Blur => "毛玻璃",
         TaskbarStyle::Acrylic => "亚克力",
+        TaskbarStyle::LiquidGlass => "液态玻璃",
         TaskbarStyle::Opaque => "纯色填充",
     }
 }
@@ -1666,7 +1668,7 @@ fn draw_taskbar_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
 
     cv.fill_rect(222, 170, 456, 1, t.divider);
 
-    // Row 2: 5 种材质快捷胶囊
+    // Row 2: 6 种材质快捷胶囊（6*71 + 5*6 = 456px 精确对齐）
     cv.text(
         222,
         179,
@@ -1677,7 +1679,7 @@ fn draw_taskbar_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
         FontKind::BodyBold,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
-    let chip_w = 86;
+    let chip_w = 71;
     let chip_gap = 6;
     for (i, &st) in TaskbarStyle::ALL.iter().enumerate() {
         let cx = 222 + (i as i32) * (chip_w + chip_gap);
@@ -1731,7 +1733,10 @@ fn draw_taskbar_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
 
     // 卡片 2：混合颜色与不透明度
     cv.draw_card(204, 304, 492, 174, t);
-    let uses_color = matches!(app.style, TaskbarStyle::Acrylic | TaskbarStyle::Opaque);
+    let uses_color = matches!(
+        app.style,
+        TaskbarStyle::Acrylic | TaskbarStyle::LiquidGlass | TaskbarStyle::Opaque
+    );
 
     draw_color_row(
         cv,
@@ -1801,7 +1806,7 @@ fn draw_taskbar_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
         444,
         456,
         18,
-        "提示：完全透明与毛玻璃无需选色；亚克力磨砂与纯色支持任意色彩与不透明度。",
+        "提示：液态玻璃自带镜面高光反射与晶透高光线；亚克力/液态玻璃/纯色均支持自定义调色。",
         t.text_muted,
         FontKind::Small,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -1931,7 +1936,7 @@ fn draw_flyouts_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
         FontKind::BodyBold,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
-    let chip_w = 86;
+    let chip_w = 71;
     let chip_gap = 6;
     for (i, &st) in TaskbarStyle::ALL.iter().enumerate() {
         let cx = 222 + (i as i32) * (chip_w + chip_gap);
@@ -1952,8 +1957,14 @@ fn draw_flyouts_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
 
     // 卡片 2：色彩、不透明度与模糊强度
     cv.draw_card(204, 256, 492, 222, t);
-    let uses_color = matches!(rule.style, TaskbarStyle::Acrylic | TaskbarStyle::Opaque);
-    let uses_blur = matches!(rule.style, TaskbarStyle::Blur | TaskbarStyle::Acrylic);
+    let uses_color = matches!(
+        rule.style,
+        TaskbarStyle::Acrylic | TaskbarStyle::LiquidGlass | TaskbarStyle::Opaque
+    );
+    let uses_blur = matches!(
+        rule.style,
+        TaskbarStyle::Blur | TaskbarStyle::Acrylic | TaskbarStyle::LiquidGlass
+    );
 
     draw_color_row(
         cv,
@@ -2097,33 +2108,34 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
     );
 
     // 卡片 1：交互动效与常规行为
-    cv.draw_card(204, 74, 492, 232, t);
+    cv.draw_card(204, 74, 492, 258, t);
 
-    // Row 1: 悬停图标弹跳
+    // Row 1: 悬停图标交互动效开关
+    let bounce_en = view.config.icon_bounce_enabled;
     cv.text(
         222,
-        88,
+        86,
         340,
         20,
-        "鼠标悬停任务栏图标弹跳动画",
+        "鼠标悬停任务栏图标交互动效",
         t.text_primary,
         FontKind::BodyBold,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
     cv.text(
         222,
-        108,
+        106,
         370,
         16,
-        "Win11 硬件加速关键帧动画，鼠标滑过任务栏软件图标时轻盈弹起",
+        "Win11 GPU 硬件加速，鼠标滑过任务栏图标时触发灵动反馈",
         t.text_muted,
         FontKind::Small,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
     cv.draw_toggle(
         636,
-        96,
-        view.config.icon_bounce_enabled,
+        94,
+        bounce_en,
         view.hovered == Some(HitAction::BounceEnableToggle),
         true,
         t,
@@ -2132,22 +2144,42 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
         hits,
         scale,
         632,
-        92,
+        90,
         50,
         30,
         HitAction::BounceEnableToggle,
         true,
     );
 
-    // Row 2: 弹跳高度滑块
+    // Row 2: 4 种动效风格快捷胶囊（4*108 + 3*8 = 456px 精确对齐）
+    let eff_w = 108;
+    let eff_gap = 8;
+    for (i, &eff) in IconHoverEffect::ALL.iter().enumerate() {
+        let ex = 222 + (i as i32) * (eff_w + eff_gap);
+        let act = HitAction::IconHoverEffectChip(eff);
+        let selected = bounce_en && view.config.icon_hover_effect == eff;
+        cv.draw_pill(
+            ex,
+            128,
+            eff_w,
+            28,
+            eff.display_name(),
+            selected,
+            bounce_en && view.hovered == Some(act),
+            None,
+            t,
+        );
+        push_hit(hits, scale, ex, 128, eff_w, 28, act, bounce_en);
+    }
+
+    // Row 3: 动效幅度滑块
     let bh = view.config.icon_bounce_height.clamp(3, 16);
-    let bounce_en = view.config.icon_bounce_enabled;
     cv.text(
         222,
-        134,
+        166,
         140,
         20,
-        "弹跳高度",
+        "动效幅度",
         if bounce_en {
             t.text_secondary
         } else {
@@ -2158,7 +2190,7 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
     );
     cv.text(
         540,
-        134,
+        166,
         138,
         20,
         format!("{bh} px"),
@@ -2168,7 +2200,7 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
     );
     cv.draw_slider(
         222,
-        158,
+        188,
         456,
         3,
         16,
@@ -2182,19 +2214,19 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
         hits,
         scale,
         222,
-        156,
+        186,
         456,
         26,
         SliderId::BounceHeight,
         bounce_en,
     );
 
-    cv.fill_rect(222, 194, 456, 1, t.divider);
+    cv.fill_rect(222, 222, 456, 1, t.divider);
 
-    // Row 3: 动态场景切换
+    // Row 4: 动态场景切换
     cv.text(
         222,
-        204,
+        231,
         340,
         20,
         "启用动态场景自动切换",
@@ -2204,7 +2236,7 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
     );
     cv.text(
         222,
-        224,
+        251,
         370,
         16,
         "根据最大化窗口、全屏应用、开始菜单与省电状态自动切换外观",
@@ -2214,7 +2246,7 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
     );
     cv.draw_toggle(
         636,
-        212,
+        239,
         view.config.dynamic_rules_enabled,
         view.hovered == Some(HitAction::DynamicEnableToggle),
         true,
@@ -2224,19 +2256,19 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
         hits,
         scale,
         632,
-        208,
+        235,
         50,
         30,
         HitAction::DynamicEnableToggle,
         true,
     );
 
-    cv.fill_rect(222, 248, 456, 1, t.divider);
+    cv.fill_rect(222, 275, 456, 1, t.divider);
 
-    // Row 4: 开机自启
+    // Row 5: 开机自启
     cv.text(
         222,
-        258,
+        284,
         340,
         20,
         "随 Windows 开机自动启动",
@@ -2246,7 +2278,7 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
     );
     cv.text(
         222,
-        278,
+        304,
         370,
         16,
         "静默驻留右下角托盘，不修改任何系统外观项，退出即无损还原",
@@ -2256,7 +2288,7 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
     );
     cv.draw_toggle(
         636,
-        266,
+        292,
         view.autostart_on,
         view.hovered == Some(HitAction::AutostartToggle),
         true,
@@ -2266,7 +2298,7 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
         hits,
         scale,
         632,
-        262,
+        288,
         50,
         30,
         HitAction::AutostartToggle,
@@ -2274,7 +2306,7 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
     );
 
     // 卡片 2：运行诊断与冲突维护
-    cv.draw_card(204, 318, 492, 160, t);
+    cv.draw_card(204, 344, 492, 134, t);
     let has_conflict = view.conflict_exe.is_some();
 
     let (banner_bg, banner_border, banner_fg, dot_c) = if has_conflict {
@@ -2282,9 +2314,9 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
     } else {
         (t.success_bg, t.card_border, t.success_fg, t.success_dot)
     };
-    cv.fill_rrect(222, 334, 456, 66, 8.0, banner_bg);
-    cv.stroke_rrect(222, 334, 456, 66, 8.0, 1.0, banner_border);
-    cv.fill_circle(240.0, 354.0, 4.2, dot_c);
+    cv.fill_rrect(222, 358, 456, 56, 8.0, banner_bg);
+    cv.stroke_rrect(222, 358, 456, 56, 8.0, 1.0, banner_border);
+    cv.fill_circle(240.0, 376.0, 4.0, dot_c);
 
     let title_str = if let Some(exe) = view.conflict_exe {
         format!("检测到同类任务栏冲突软件：{exe}")
@@ -2310,9 +2342,9 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
 
     cv.text(
         252,
-        343,
+        365,
         412,
-        22,
+        20,
         title_str,
         banner_fg,
         FontKind::BodyBold,
@@ -2320,9 +2352,9 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
     );
     cv.text(
         236,
-        370,
+        388,
         428,
-        20,
+        18,
         sub_str,
         t.text_secondary,
         FontKind::Small,
@@ -2332,9 +2364,9 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
     // 快捷维护按钮行
     cv.draw_button(
         222,
-        418,
+        428,
         152,
-        34,
+        32,
         "一键检测并清理冲突",
         if has_conflict {
             BtnVariant::Warning
@@ -2345,13 +2377,13 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
         true,
         t,
     );
-    push_hit(hits, scale, 222, 418, 152, 34, HitAction::CleanConflict, true);
+    push_hit(hits, scale, 222, 428, 152, 32, HitAction::CleanConflict, true);
 
     cv.draw_button(
         384,
-        418,
+        428,
         146,
-        34,
+        32,
         "重新挂载 XAML TAP",
         BtnVariant::Secondary,
         view.hovered == Some(HitAction::ReconnectTap),
@@ -2362,23 +2394,23 @@ fn draw_general_page(cv: &mut Canvas<'_>, view: &RenderView<'_>, hits: &mut Vec<
         hits,
         scale,
         384,
-        418,
+        428,
         146,
-        34,
+        32,
         HitAction::ReconnectTap,
         view.is_win11,
     );
 
     cv.draw_button(
         540,
-        418,
+        428,
         138,
-        34,
+        32,
         "恢复全部默认配置",
         BtnVariant::Secondary,
         view.hovered == Some(HitAction::ResetDefault),
         true,
         t,
     );
-    push_hit(hits, scale, 540, 418, 138, 34, HitAction::ResetDefault, true);
+    push_hit(hits, scale, 540, 428, 138, 32, HitAction::ResetDefault, true);
 }
