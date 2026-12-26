@@ -14,7 +14,7 @@ $repoRoot   = $PSScriptRoot
 $targetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot 'target' }
 $targetRel  = Join-Path $targetBase 'release'
 $releaseDir = Join-Path $repoRoot 'release'
-$zipPath    = Join-Path $releaseDir 'FrostShell-v1.0.1-Win11-x64.zip'
+$zipPath    = Join-Path $releaseDir 'FrostShell-v1.0.2-Win11-x64.zip'
 
 Set-Location $repoRoot
 
@@ -201,7 +201,7 @@ Copy-Item "$targetRel\FrostShell.exe" $exeOut -Force
 
 $readmeOut = Join-Path $releaseDir '使用说明.txt'
 $readmeText = @"
-FrostShell 霜壳 (v1.0.1 便携版)
+FrostShell 霜壳 (v1.0.2 便携版)
 ================================================
 
 【使用方法】

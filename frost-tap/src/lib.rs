@@ -687,8 +687,10 @@ impl TaskbarTapSite {
             } else {
                 // AppContainer 轻量轮询线程：支持主程序退出自动还原、重启自动恢复；
                 // 若检测到更高版本的主程序接管，立即彻底静默退出，绝不与新版争夺画刷控制权！
+                // 同时对单次瞬态文件读取失败做 3 次连续容错，杜绝并发 I/O 导致的偶发闪回。
                 let my_gen = ACTIVE_SITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
                 let mut last_applied: Option<(u32, u32, u32)> = None;
+                let mut miss_streak: u32 = 0;
                 loop {
                     if stopped.load(Ordering::Acquire)
                         || ACTIVE_SITE_GEN.load(Ordering::Acquire) != my_gen
@@ -697,8 +699,12 @@ impl TaskbarTapSite {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));
 
-                    if let Some(ref path) = state_file {
-                        if let Some(raw) = FlyoutStateSnapshot::read_raw_from_file(path) {
+                    let snap_opt = state_file
+                        .as_ref()
+                        .and_then(|p| FlyoutStateSnapshot::read_raw_from_file(p));
+
+                    let desired = match snap_opt {
+                        Some(raw) => {
                             if raw.version != SHM_VERSION {
                                 stopped.store(true, Ordering::Release);
                                 if let Ok(mut g) = inner_arc.lock() {
@@ -709,10 +715,39 @@ impl TaskbarTapSite {
                                 }
                                 break;
                             }
+                            let now = FlyoutStateSnapshot::now_ms();
+                            let stale =
+                                now > raw.heartbeat_ms && (now - raw.heartbeat_ms) > 6000;
+                            if raw.shutdown != 0 {
+                                miss_streak = 0;
+                                DesiredVisual::restore()
+                            } else if stale {
+                                miss_streak += 1;
+                                if miss_streak < 3 {
+                                    continue;
+                                }
+                                DesiredVisual::restore()
+                            } else {
+                                miss_streak = 0;
+                                DesiredVisual {
+                                    bg_mode: XAML_BG_RESTORE,
+                                    tint_argb: 0,
+                                    hide_border: false,
+                                    flyout_mask: raw.flyout_mask,
+                                    flyout_tint_opacity: raw.flyout_tint_opacity,
+                                    flyout_tint_rgb: raw.flyout_tint_rgb,
+                                }
+                            }
                         }
-                    }
+                        None => {
+                            miss_streak += 1;
+                            if miss_streak < 3 {
+                                continue;
+                            }
+                            DesiredVisual::restore()
+                        }
+                    };
 
-                    let desired = Self::read_desired(&None, &state_file);
                     let cur = (
                         desired.flyout_mask,
                         desired.flyout_tint_opacity,

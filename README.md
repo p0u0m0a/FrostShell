@@ -35,7 +35,7 @@
 
 ## 使用方法
 
-1. 从 [Releases](https://github.com/p0u0m0a/FrostShell/releases) 下载 `FrostShell-v1.0.1-Win11-x64.zip` 解压，或直接双击 `FrostShell.exe`。
+1. 从 [Releases](https://github.com/p0u0m0a/FrostShell/releases) 下载 `FrostShell-v1.0.2-Win11-x64.zip` 解压，或直接双击 `FrostShell.exe`。
 2. 首次运行时会自动将运行时模块释放至 `C:\ProgramData\FrostShell\` 并自动配置 AppContainer / LPAC 权限，从桌面、下载目录或任意位置启动均可生效（注：五大系统面板模糊化与图标悬停弹跳仅支持 **Windows 11**；Windows 10 仅支持任务栏美化）。
 3. 程序常驻右下角系统托盘：
    - **左键单击托盘图标**：打开设置窗口

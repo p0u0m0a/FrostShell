@@ -337,12 +337,26 @@ pub fn tap_runtime_dir() -> PathBuf {
 }
 
 pub fn tap_dll_path() -> PathBuf {
-    tap_runtime_dir().join("frostshell_tap.dll")
+    tap_runtime_dir().join(format!("frostshell_tap_v{SHM_VERSION}.dll"))
 }
 
-/// 确保运行目录中存在与当前版本一致的 frostshell_tap.dll（实现真正单文件便携自动释放）
+/// 确保运行目录中存在与当前版本一致的 frostshell_tap_v{N}.dll（避免旧版占用导致热升级覆写失败）
 pub fn ensure_tap_dll_extracted() -> Option<PathBuf> {
-    let dll_path = tap_dll_path();
+    let dir = tap_runtime_dir();
+    let expected_name = format!("frostshell_tap_v{SHM_VERSION}.dll");
+    let dll_path = dir.join(&expected_name);
+
+    // 尝试清理已解除占用的旧版运行时 DLL
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("frostshell_tap") && s.ends_with(".dll") && s != expected_name {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     let needs_write = match std::fs::metadata(&dll_path) {
         Ok(meta) => meta.len() != EMBEDDED_TAP_DLL.len() as u64,
         Err(_) => true,

@@ -10,14 +10,14 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{CreateEventW, OpenEventW, SetEvent, EVENT_ALL_ACCESS};
 
-/// FrostShell TAP COM 类唯一标识 v2: {9C6CD08F-7B3A-95B1-6C84-3A71CB54D032}
-pub const TAP_CLSID: GUID = GUID::from_u128(0x9c6cd08f_7b3a_95b1_6c84_3a71cb54d032);
+/// FrostShell TAP COM 类唯一标识 v3: {AD7DE190-8C4B-A6C2-7D95-4B82DC65E143}
+pub const TAP_CLSID: GUID = GUID::from_u128(0xad7de190_8c4b_a6c2_7d95_4b82dc65e143);
 
 pub const SHM_MAGIC: u32 = 0x4652_5354; // "FRST"
-pub const SHM_VERSION: u32 = 2;
+pub const SHM_VERSION: u32 = 3;
 
-pub const SHM_NAME_STR: &str = "Local\\FrostShellState_v2";
-pub const EVENT_NAME_STR: &str = "Local\\FrostShellEvent_v2";
+pub const SHM_NAME_STR: &str = "Local\\FrostShellState_v3";
+pub const EVENT_NAME_STR: &str = "Local\\FrostShellEvent_v3";
 pub const FLYOUT_STATE_FILENAME: &str = "frostshell_state.bin";
 
 /// 5 大系统弹出面板独立模糊化位掩码
@@ -62,12 +62,24 @@ impl FlyoutStateSnapshot {
     }
 
     pub fn write_to_file(&self, path: &Path) {
+        use std::io::{Seek, SeekFrom, Write};
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 self as *const Self as *const u8,
                 std::mem::size_of::<Self>(),
             )
         };
+        // 原地覆写（不截断为 0 字节），彻底消除每 2 秒心跳刷新时 AppContainer 并发读到 0 字节闪回原版的竞态！
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(path)
+        {
+            if f.seek(SeekFrom::Start(0)).is_ok() {
+                let _ = f.write_all(bytes);
+                return;
+            }
+        }
         let _ = std::fs::write(path, bytes);
     }
 
