@@ -14,7 +14,7 @@ $repoRoot   = $PSScriptRoot
 $targetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot 'target' }
 $targetRel  = Join-Path $targetBase 'release'
 $releaseDir = Join-Path $repoRoot 'release'
-$zipPath    = Join-Path $releaseDir 'FrostShell-v1.4.1-Win11-x64.zip'
+$zipPath    = Join-Path $releaseDir 'FrostShell-v1.5.0-Win11-x64.zip'
 
 Set-Location $repoRoot
 

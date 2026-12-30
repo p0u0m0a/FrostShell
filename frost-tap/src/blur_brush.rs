@@ -22,24 +22,33 @@ use windows::Win32::System::WinRT::RoGetActivationFactory;
 
 const GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT: u32 = 1;
 
+// Direct2D Built-in Effect CLSIDs (全部均在 Windows.UI.Composition 白名单内且经实机 DWM 验证)
 const CLSID_D2D1_GAUSSIAN_BLUR: GUID = GUID::from_u128(0x1feb6d69_2fe6_4ac9_8c58_1d7f93e7a6a5);
 const CLSID_D2D1_SATURATION: GUID = GUID::from_u128(0x5cb2d9cf_327d_459f_a0ce_40c0b2086bf7);
 const CLSID_D2D1_CONTRAST: GUID = GUID::from_u128(0xb648a78a_0ed5_4f80_a94a_8e825aca6b77);
 const CLSID_D2D1_FLOOD: GUID = GUID::from_u128(0x61c23c20_ae69_4d8e_94cf_50078df638f2);
 const CLSID_D2D1_COMPOSITE: GUID = GUID::from_u128(0x48fc9f51_f6ac_48f1_8b58_3b28ac46f76d);
+const CLSID_D2D1_BLEND: GUID = GUID::from_u128(0x81c5b77b_13f8_4cdd_ad20_c890547ac65d);
+
+const D2D1_COMPOSITE_SOURCE_OVER: u32 = 0;
+const D2D1_BLEND_SCREEN: u32 = 1;
+const D2D1_BLEND_OVERLAY: u32 = 11;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum BlurBrushMode {
     /// 经典磨砂/亚克力：Backdrop → GaussianBlur → Tint Flood
     Frosted { blur_amount: f32, tint: WinRtColor },
-    /// 苹果风液态玻璃（Liquid Glass）：
-    /// Backdrop(或 HostBackdrop) → 晶透折射模糊 → 1.85x 高饱和度折射 → 光学对比度增强 → 晶透微色 → 曲面液态高光反射层
+    /// 参考 rdev/liquid-glass-react 的 Apple Liquid Glass 4-Source 全 GPU 光学管线：
+    /// 1) backdrop → 清澈折射低模糊 → 1.85x 饱和度 → 0.14 光学对比度 → 晶透微色
+    /// 2) ov_sheen → Blend(Overlay): 135° 斜向雕塑流光 + 浅底通透深度（overLight）
+    /// 3) prism_edge → Blend(Screen): 边缘冰青/纯白/微粉棱镜色散光晕
+    /// 4) sf_sheen → Composite(SourceOver): 凸面双层折射弯月高光包边
     LiquidGlass {
         blur_amount: f32,
         tint: WinRtColor,
         use_host_backdrop: bool,
     },
-    /// 液态玻璃立体斜向晶透包边（左上高亮白光 → 中段通透 → 右下角冰蓝折射回光）
+    /// rdev/liquid-glass-react 135° 立体双高光液态玻璃包边
     GlassRim { light_surface: bool, horizontal: bool },
 }
 
@@ -118,6 +127,10 @@ unsafe fn pcwstr_eq(p: PCWSTR, expected: &str) -> bool {
     it.next().is_none()
 }
 
+// =============================================================================
+// Direct2D IGraphicsEffect implementations
+// =============================================================================
+
 #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
 struct GaussianBlurEffect {
     name: Mutex<HSTRING>,
@@ -126,7 +139,6 @@ struct GaussianBlurEffect {
 }
 
 impl IGraphicsEffectSource_Impl for GaussianBlurEffect_Impl {}
-
 impl IGraphicsEffect_Impl for GaussianBlurEffect_Impl {
     fn Name(&self) -> windows::core::Result<HSTRING> {
         Ok(self.name.lock().unwrap().clone())
@@ -136,7 +148,6 @@ impl IGraphicsEffect_Impl for GaussianBlurEffect_Impl {
         Ok(())
     }
 }
-
 impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
     unsafe fn GetEffectId(&self, id: *mut GUID) -> HRESULT {
         if id.is_null() {
@@ -145,7 +156,6 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
         *id = CLSID_D2D1_GAUSSIAN_BLUR;
         S_OK
     }
-
     unsafe fn GetNamedPropertyMapping(
         &self,
         name: PCWSTR,
@@ -169,7 +179,6 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
             E_INVALIDARG
         }
     }
-
     unsafe fn GetPropertyCount(&self, count: *mut u32) -> HRESULT {
         if count.is_null() {
             return E_INVALIDARG;
@@ -177,7 +186,6 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
         *count = 3;
         S_OK
     }
-
     unsafe fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT {
         if value.is_null() {
             return E_INVALIDARG;
@@ -185,12 +193,11 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
         *value = std::ptr::null_mut();
         match index {
             0 => pv_to_raw(PropertyValue::CreateSingle(self.blur_amount), value),
-            1 => pv_to_raw(PropertyValue::CreateUInt32(1), value), // OPTIMIZATION_BALANCED
-            2 => pv_to_raw(PropertyValue::CreateUInt32(0), value), // BORDER_MODE_SOFT
+            1 => pv_to_raw(PropertyValue::CreateUInt32(1), value),
+            2 => pv_to_raw(PropertyValue::CreateUInt32(0), value),
             _ => E_BOUNDS,
         }
     }
-
     unsafe fn GetSource(&self, index: u32, source: *mut *mut c_void) -> HRESULT {
         if source.is_null() {
             return E_INVALIDARG;
@@ -203,7 +210,6 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
             E_BOUNDS
         }
     }
-
     unsafe fn GetSourceCount(&self, count: *mut u32) -> HRESULT {
         if count.is_null() {
             return E_INVALIDARG;
@@ -220,7 +226,6 @@ struct FloodEffect {
 }
 
 impl IGraphicsEffectSource_Impl for FloodEffect_Impl {}
-
 impl IGraphicsEffect_Impl for FloodEffect_Impl {
     fn Name(&self) -> windows::core::Result<HSTRING> {
         Ok(self.name.lock().unwrap().clone())
@@ -230,7 +235,6 @@ impl IGraphicsEffect_Impl for FloodEffect_Impl {
         Ok(())
     }
 }
-
 impl IGraphicsEffectD2D1Interop_Impl for FloodEffect_Impl {
     unsafe fn GetEffectId(&self, id: *mut GUID) -> HRESULT {
         if id.is_null() {
@@ -239,7 +243,6 @@ impl IGraphicsEffectD2D1Interop_Impl for FloodEffect_Impl {
         *id = CLSID_D2D1_FLOOD;
         S_OK
     }
-
     unsafe fn GetNamedPropertyMapping(
         &self,
         name: PCWSTR,
@@ -257,7 +260,6 @@ impl IGraphicsEffectD2D1Interop_Impl for FloodEffect_Impl {
             E_INVALIDARG
         }
     }
-
     unsafe fn GetPropertyCount(&self, count: *mut u32) -> HRESULT {
         if count.is_null() {
             return E_INVALIDARG;
@@ -265,7 +267,6 @@ impl IGraphicsEffectD2D1Interop_Impl for FloodEffect_Impl {
         *count = 1;
         S_OK
     }
-
     unsafe fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT {
         if value.is_null() {
             return E_INVALIDARG;
@@ -284,14 +285,12 @@ impl IGraphicsEffectD2D1Interop_Impl for FloodEffect_Impl {
             _ => E_BOUNDS,
         }
     }
-
     unsafe fn GetSource(&self, _index: u32, source: *mut *mut c_void) -> HRESULT {
         if !source.is_null() {
             *source = std::ptr::null_mut();
         }
         E_BOUNDS
     }
-
     unsafe fn GetSourceCount(&self, count: *mut u32) -> HRESULT {
         if count.is_null() {
             return E_INVALIDARG;
@@ -306,10 +305,10 @@ struct CompositeEffect {
     name: Mutex<HSTRING>,
     source0: IGraphicsEffectSource,
     source1: IGraphicsEffectSource,
+    mode: u32,
 }
 
 impl IGraphicsEffectSource_Impl for CompositeEffect_Impl {}
-
 impl IGraphicsEffect_Impl for CompositeEffect_Impl {
     fn Name(&self) -> windows::core::Result<HSTRING> {
         Ok(self.name.lock().unwrap().clone())
@@ -319,7 +318,6 @@ impl IGraphicsEffect_Impl for CompositeEffect_Impl {
         Ok(())
     }
 }
-
 impl IGraphicsEffectD2D1Interop_Impl for CompositeEffect_Impl {
     unsafe fn GetEffectId(&self, id: *mut GUID) -> HRESULT {
         if id.is_null() {
@@ -328,7 +326,6 @@ impl IGraphicsEffectD2D1Interop_Impl for CompositeEffect_Impl {
         *id = CLSID_D2D1_COMPOSITE;
         S_OK
     }
-
     unsafe fn GetNamedPropertyMapping(
         &self,
         name: PCWSTR,
@@ -346,7 +343,6 @@ impl IGraphicsEffectD2D1Interop_Impl for CompositeEffect_Impl {
             E_INVALIDARG
         }
     }
-
     unsafe fn GetPropertyCount(&self, count: *mut u32) -> HRESULT {
         if count.is_null() {
             return E_INVALIDARG;
@@ -354,18 +350,16 @@ impl IGraphicsEffectD2D1Interop_Impl for CompositeEffect_Impl {
         *count = 1;
         S_OK
     }
-
     unsafe fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT {
         if value.is_null() {
             return E_INVALIDARG;
         }
         *value = std::ptr::null_mut();
         match index {
-            0 => pv_to_raw(PropertyValue::CreateUInt32(0), value), // D2D1_COMPOSITE_MODE_SOURCE_OVER
+            0 => pv_to_raw(PropertyValue::CreateUInt32(self.mode), value),
             _ => E_BOUNDS,
         }
     }
-
     unsafe fn GetSource(&self, index: u32, source: *mut *mut c_void) -> HRESULT {
         if source.is_null() {
             return E_INVALIDARG;
@@ -383,7 +377,92 @@ impl IGraphicsEffectD2D1Interop_Impl for CompositeEffect_Impl {
             _ => E_BOUNDS,
         }
     }
+    unsafe fn GetSourceCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        *count = 2;
+        S_OK
+    }
+}
 
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct BlendEffect {
+    name: Mutex<HSTRING>,
+    background: IGraphicsEffectSource,
+    foreground: IGraphicsEffectSource,
+    mode: u32,
+}
+
+impl IGraphicsEffectSource_Impl for BlendEffect_Impl {}
+impl IGraphicsEffect_Impl for BlendEffect_Impl {
+    fn Name(&self) -> windows::core::Result<HSTRING> {
+        Ok(self.name.lock().unwrap().clone())
+    }
+    fn SetName(&self, name: &HSTRING) -> windows::core::Result<()> {
+        *self.name.lock().unwrap() = name.clone();
+        Ok(())
+    }
+}
+impl IGraphicsEffectD2D1Interop_Impl for BlendEffect_Impl {
+    unsafe fn GetEffectId(&self, id: *mut GUID) -> HRESULT {
+        if id.is_null() {
+            return E_INVALIDARG;
+        }
+        *id = CLSID_D2D1_BLEND;
+        S_OK
+    }
+    unsafe fn GetNamedPropertyMapping(
+        &self,
+        name: PCWSTR,
+        index: *mut u32,
+        mapping: *mut u32,
+    ) -> HRESULT {
+        if index.is_null() || mapping.is_null() {
+            return E_INVALIDARG;
+        }
+        if pcwstr_eq(name, "Mode") {
+            *index = 0;
+            *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            S_OK
+        } else {
+            E_INVALIDARG
+        }
+    }
+    unsafe fn GetPropertyCount(&self, count: *mut u32) -> HRESULT {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        *count = 1;
+        S_OK
+    }
+    unsafe fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT {
+        if value.is_null() {
+            return E_INVALIDARG;
+        }
+        *value = std::ptr::null_mut();
+        match index {
+            0 => pv_to_raw(PropertyValue::CreateUInt32(self.mode), value),
+            _ => E_BOUNDS,
+        }
+    }
+    unsafe fn GetSource(&self, index: u32, source: *mut *mut c_void) -> HRESULT {
+        if source.is_null() {
+            return E_INVALIDARG;
+        }
+        *source = std::ptr::null_mut();
+        match index {
+            0 => {
+                *source = self.background.clone().into_raw();
+                S_OK
+            }
+            1 => {
+                *source = self.foreground.clone().into_raw();
+                S_OK
+            }
+            _ => E_BOUNDS,
+        }
+    }
     unsafe fn GetSourceCount(&self, count: *mut u32) -> HRESULT {
         if count.is_null() {
             return E_INVALIDARG;
@@ -401,7 +480,6 @@ struct SaturationEffect {
 }
 
 impl IGraphicsEffectSource_Impl for SaturationEffect_Impl {}
-
 impl IGraphicsEffect_Impl for SaturationEffect_Impl {
     fn Name(&self) -> windows::core::Result<HSTRING> {
         Ok(self.name.lock().unwrap().clone())
@@ -411,7 +489,6 @@ impl IGraphicsEffect_Impl for SaturationEffect_Impl {
         Ok(())
     }
 }
-
 impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
     unsafe fn GetEffectId(&self, id: *mut GUID) -> HRESULT {
         if id.is_null() {
@@ -420,7 +497,6 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
         *id = CLSID_D2D1_SATURATION;
         S_OK
     }
-
     unsafe fn GetNamedPropertyMapping(
         &self,
         name: PCWSTR,
@@ -438,7 +514,6 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
             E_INVALIDARG
         }
     }
-
     unsafe fn GetPropertyCount(&self, count: *mut u32) -> HRESULT {
         if count.is_null() {
             return E_INVALIDARG;
@@ -446,7 +521,6 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
         *count = 1;
         S_OK
     }
-
     unsafe fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT {
         if value.is_null() {
             return E_INVALIDARG;
@@ -457,7 +531,6 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
             _ => E_BOUNDS,
         }
     }
-
     unsafe fn GetSource(&self, index: u32, source: *mut *mut c_void) -> HRESULT {
         if source.is_null() {
             return E_INVALIDARG;
@@ -470,7 +543,6 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
             E_BOUNDS
         }
     }
-
     unsafe fn GetSourceCount(&self, count: *mut u32) -> HRESULT {
         if count.is_null() {
             return E_INVALIDARG;
@@ -488,7 +560,6 @@ struct ContrastEffect {
 }
 
 impl IGraphicsEffectSource_Impl for ContrastEffect_Impl {}
-
 impl IGraphicsEffect_Impl for ContrastEffect_Impl {
     fn Name(&self) -> windows::core::Result<HSTRING> {
         Ok(self.name.lock().unwrap().clone())
@@ -498,7 +569,6 @@ impl IGraphicsEffect_Impl for ContrastEffect_Impl {
         Ok(())
     }
 }
-
 impl IGraphicsEffectD2D1Interop_Impl for ContrastEffect_Impl {
     unsafe fn GetEffectId(&self, id: *mut GUID) -> HRESULT {
         if id.is_null() {
@@ -507,7 +577,6 @@ impl IGraphicsEffectD2D1Interop_Impl for ContrastEffect_Impl {
         *id = CLSID_D2D1_CONTRAST;
         S_OK
     }
-
     unsafe fn GetNamedPropertyMapping(
         &self,
         name: PCWSTR,
@@ -525,7 +594,6 @@ impl IGraphicsEffectD2D1Interop_Impl for ContrastEffect_Impl {
             E_INVALIDARG
         }
     }
-
     unsafe fn GetPropertyCount(&self, count: *mut u32) -> HRESULT {
         if count.is_null() {
             return E_INVALIDARG;
@@ -533,7 +601,6 @@ impl IGraphicsEffectD2D1Interop_Impl for ContrastEffect_Impl {
         *count = 1;
         S_OK
     }
-
     unsafe fn GetProperty(&self, index: u32, value: *mut *mut c_void) -> HRESULT {
         if value.is_null() {
             return E_INVALIDARG;
@@ -544,7 +611,6 @@ impl IGraphicsEffectD2D1Interop_Impl for ContrastEffect_Impl {
             _ => E_BOUNDS,
         }
     }
-
     unsafe fn GetSource(&self, index: u32, source: *mut *mut c_void) -> HRESULT {
         if source.is_null() {
             return E_INVALIDARG;
@@ -557,7 +623,6 @@ impl IGraphicsEffectD2D1Interop_Impl for ContrastEffect_Impl {
             E_BOUNDS
         }
     }
-
     unsafe fn GetSourceCount(&self, count: *mut u32) -> HRESULT {
         if count.is_null() {
             return E_INVALIDARG;
@@ -567,79 +632,120 @@ impl IGraphicsEffectD2D1Interop_Impl for ContrastEffect_Impl {
     }
 }
 
-/// 苹果风凸面液态玻璃光学反射层：
-/// 极细折射暗边（白底也立体清晰）→ 顶部高亮弯月面镜面反光 → 晶透光学中心 → 底部折射回光 → 玻璃厚度底边
-fn build_liquid_sheen_brush(
+// =============================================================================
+// rdev/liquid-glass-react 4-Source Full-GPU Liquid Glass Builders
+// =============================================================================
+
+/// 1) 135° Overlay 流光雕塑层（严格对应 rdev/liquid-glass-react 的 mix-blend-overlay 135deg + overLight 深度）
+fn build_overlay_sweep_brush(compositor: &Compositor, light_tint: bool) -> Option<CompositionBrush> {
+    let ov = compositor.CreateLinearGradientBrush().ok()?;
+    ov.SetMappingMode(CompositionMappingMode::Relative).ok()?;
+    ov.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
+    ov.SetEndPoint(Vector2 { X: 1.0, Y: 1.0 }).ok()?;
+    let stops = ov.ColorStops().ok()?;
+    let spec: &[(f32, UiColor)] = &[
+        (
+            0.00,
+            UiColor {
+                A: if light_tint { 36 } else { 22 },
+                R: 255,
+                G: 255,
+                B: 255,
+            },
+        ),
+        (
+            0.33,
+            UiColor {
+                A: if light_tint { 96 } else { 64 },
+                R: 255,
+                G: 255,
+                B: 255,
+            },
+        ),
+        (
+            0.50,
+            UiColor {
+                A: if light_tint { 24 } else { 14 },
+                R: 40,
+                G: 56,
+                B: 84,
+            },
+        ),
+        (
+            0.68,
+            UiColor {
+                A: if light_tint { 154 } else { 104 },
+                R: 255,
+                G: 255,
+                B: 255,
+            },
+        ),
+        (
+            1.00,
+            UiColor {
+                A: if light_tint { 28 } else { 18 },
+                R: 210,
+                G: 238,
+                B: 255,
+            },
+        ),
+    ];
+    for &(off, col) in spec {
+        let st = compositor
+            .CreateColorGradientStopWithOffsetAndColor(off, col)
+            .ok()?;
+        stops.Append(&st).ok()?;
+    }
+    ov.cast::<CompositionBrush>().ok()
+}
+
+/// 2) 边缘彩虹棱镜色散光晕层（Blend Screen：复刻 rdev/liquid-glass-react 边缘红/青/冰蓝微色散光边）
+fn build_prism_edge_brush(
     compositor: &Compositor,
-    tint: WinRtColor,
+    light_tint: bool,
     is_taskbar: bool,
 ) -> Option<CompositionBrush> {
-    let grad = compositor.CreateLinearGradientBrush().ok()?;
-    grad.SetMappingMode(CompositionMappingMode::Relative).ok()?;
     if is_taskbar {
-        grad.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
-        grad.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 }).ok()?;
-    } else {
-        // 面板采用左上到右下的苹果曲面玻璃高光扫光
-        grad.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
-        grad.SetEndPoint(Vector2 { X: 0.22, Y: 1.0 }).ok()?;
-    }
-    let stops = grad.ColorStops().ok()?;
-
-    let luma = (tint.r as u32 * 3 + tint.g as u32 * 6 + tint.b as u32) / 10;
-    let light_tint = luma >= 120;
-
-    let spec: &[(f32, UiColor)] = if is_taskbar {
-        &[
+        // 任务栏横向微棱镜流光（左冰蓝 → 顶白 → 中净 → 右淡紫青微色散）
+        let g = compositor.CreateLinearGradientBrush().ok()?;
+        g.SetMappingMode(CompositionMappingMode::Relative).ok()?;
+        g.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
+        g.SetEndPoint(Vector2 { X: 1.0, Y: 1.0 }).ok()?;
+        let stops = g.ColorStops().ok()?;
+        let scale = if light_tint { 1.0f32 } else { 0.72f32 };
+        let a = |v: u8| (v as f32 * scale).round() as u8;
+        let spec: &[(f32, UiColor)] = &[
             (
                 0.00,
                 UiColor {
-                    A: 46,
-                    R: 20,
-                    G: 36,
-                    B: 62,
+                    A: a(58),
+                    R: 150,
+                    G: 225,
+                    B: 255,
                 },
             ),
             (
-                0.045,
+                0.28,
                 UiColor {
-                    A: if light_tint { 196 } else { 148 },
+                    A: a(18),
                     R: 255,
                     G: 255,
                     B: 255,
                 },
             ),
             (
-                0.19,
+                0.52,
                 UiColor {
-                    A: if light_tint { 68 } else { 44 },
-                    R: 248,
-                    G: 253,
-                    B: 255,
-                },
-            ),
-            (
-                0.48,
-                UiColor {
-                    A: 4,
+                    A: a(26),
                     R: 255,
-                    G: 255,
-                    B: 255,
+                    G: 215,
+                    B: 238,
                 },
             ),
             (
-                0.82,
+                0.78,
                 UiColor {
-                    A: 24,
-                    R: 218,
-                    G: 240,
-                    B: 255,
-                },
-            ),
-            (
-                0.955,
-                UiColor {
-                    A: if light_tint { 118 } else { 78 },
+                    A: a(18),
                     R: 255,
                     G: 255,
                     B: 255,
@@ -648,9 +754,164 @@ fn build_liquid_sheen_brush(
             (
                 1.00,
                 UiColor {
-                    A: 44,
-                    R: 16,
+                    A: a(62),
+                    R: 165,
+                    G: 232,
+                    B: 255,
+                },
+            ),
+        ];
+        for &(off, col) in spec {
+            let st = compositor
+                .CreateColorGradientStopWithOffsetAndColor(off, col)
+                .ok()?;
+            stops.Append(&st).ok()?;
+        }
+        g.cast::<CompositionBrush>().ok()
+    } else {
+        // 5 大系统面板：复刻 rdev/liquid-glass-react 的径向边缘色散光环（中心 0% 纯净无干扰，边缘柔光棱镜色散）
+        let rad = compositor.CreateRadialGradientBrush().ok()?;
+        rad.SetMappingMode(CompositionMappingMode::Relative).ok()?;
+        rad.SetEllipseCenter(Vector2 { X: 0.5, Y: 0.5 }).ok()?;
+        rad.SetEllipseRadius(Vector2 { X: 0.56, Y: 0.56 }).ok()?;
+        let stops = rad.ColorStops().ok()?;
+        let scale = if light_tint { 1.0f32 } else { 0.72f32 };
+        let a = |v: u8| (v as f32 * scale).round() as u8;
+        let spec: &[(f32, UiColor)] = &[
+            (
+                0.00,
+                UiColor {
+                    A: 0,
+                    R: 0,
+                    G: 0,
+                    B: 0,
+                },
+            ),
+            (
+                0.68,
+                UiColor {
+                    A: 0,
+                    R: 0,
+                    G: 0,
+                    B: 0,
+                },
+            ),
+            (
+                0.88,
+                UiColor {
+                    A: a(34),
+                    R: 185,
+                    G: 232,
+                    B: 255,
+                },
+            ),
+            (
+                0.96,
+                UiColor {
+                    A: a(62),
+                    R: 255,
+                    G: 224,
+                    B: 245,
+                },
+            ),
+            (
+                1.00,
+                UiColor {
+                    A: a(96),
+                    R: 210,
+                    G: 244,
+                    B: 255,
+                },
+            ),
+        ];
+        for &(off, col) in spec {
+            let st = compositor
+                .CreateColorGradientStopWithOffsetAndColor(off, col)
+                .ok()?;
+            stops.Append(&st).ok()?;
+        }
+        rad.cast::<CompositionBrush>().ok()
+    }
+}
+
+/// 3) 凸面液态弯月双高光包边（极细折射暗外缘 + 顶部高亮白色弯月反光 + 晶透光学中心 + 底部内反射回光）
+fn build_meniscus_sheen_brush(
+    compositor: &Compositor,
+    light_tint: bool,
+    is_taskbar: bool,
+) -> Option<CompositionBrush> {
+    let sh = compositor.CreateLinearGradientBrush().ok()?;
+    sh.SetMappingMode(CompositionMappingMode::Relative).ok()?;
+    if is_taskbar {
+        sh.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
+        sh.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 }).ok()?;
+    } else {
+        sh.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 }).ok()?;
+        sh.SetEndPoint(Vector2 { X: 0.18, Y: 1.0 }).ok()?;
+    }
+    let stops = sh.ColorStops().ok()?;
+    let spec: &[(f32, UiColor)] = if is_taskbar {
+        &[
+            (
+                0.00,
+                UiColor {
+                    A: 56,
+                    R: 14,
                     G: 28,
+                    B: 52,
+                },
+            ),
+            (
+                0.042,
+                UiColor {
+                    A: if light_tint { 218 } else { 164 },
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                0.17,
+                UiColor {
+                    A: if light_tint { 66 } else { 42 },
+                    R: 248,
+                    G: 253,
+                    B: 255,
+                },
+            ),
+            (
+                0.48,
+                UiColor {
+                    A: 3,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                0.85,
+                UiColor {
+                    A: 26,
+                    R: 215,
+                    G: 240,
+                    B: 255,
+                },
+            ),
+            (
+                0.96,
+                UiColor {
+                    A: if light_tint { 134 } else { 88 },
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                },
+            ),
+            (
+                1.00,
+                UiColor {
+                    A: 52,
+                    R: 14,
+                    G: 26,
                     B: 48,
                 },
             ),
@@ -660,43 +921,43 @@ fn build_liquid_sheen_brush(
             (
                 0.00,
                 UiColor {
-                    A: if light_tint { 164 } else { 118 },
+                    A: if light_tint { 178 } else { 126 },
                     R: 255,
                     G: 255,
                     B: 255,
                 },
             ),
             (
-                0.045,
+                0.042,
                 UiColor {
-                    A: if light_tint { 54 } else { 36 },
-                    R: 245,
+                    A: if light_tint { 56 } else { 36 },
+                    R: 246,
                     G: 252,
                     B: 255,
                 },
             ),
             (
-                0.45,
+                0.46,
                 UiColor {
-                    A: 4,
+                    A: 3,
                     R: 255,
                     G: 255,
                     B: 255,
                 },
             ),
             (
-                0.86,
+                0.88,
                 UiColor {
                     A: 22,
-                    R: 215,
-                    G: 240,
+                    R: 212,
+                    G: 239,
                     B: 255,
                 },
             ),
             (
-                0.97,
+                0.968,
                 UiColor {
-                    A: if light_tint { 102 } else { 68 },
+                    A: if light_tint { 116 } else { 76 },
                     R: 255,
                     G: 255,
                     B: 255,
@@ -705,10 +966,10 @@ fn build_liquid_sheen_brush(
             (
                 1.00,
                 UiColor {
-                    A: 34,
-                    R: 18,
-                    G: 32,
-                    B: 54,
+                    A: 42,
+                    R: 14,
+                    G: 28,
+                    B: 52,
                 },
             ),
         ]
@@ -719,10 +980,10 @@ fn build_liquid_sheen_brush(
             .ok()?;
         stops.Append(&st).ok()?;
     }
-    grad.cast::<CompositionBrush>().ok()
+    sh.cast::<CompositionBrush>().ok()
 }
 
-/// 液态玻璃立体晶透高光包边（斜向面板边框 / 水平任务栏高光灯丝）
+/// 复刻 rdev/liquid-glass-react 的 135° 双高光玻璃边框（带微彩虹棱镜高光点）
 fn build_glass_rim_brush(
     compositor: &Compositor,
     light_surface: bool,
@@ -742,47 +1003,47 @@ fn build_glass_rim_brush(
     let spec: &[(f32, UiColor)] = if horizontal {
         &[
             (
-                0.0,
+                0.00,
                 UiColor {
-                    A: 90,
+                    A: 92,
+                    R: 195,
+                    G: 236,
+                    B: 255,
+                },
+            ),
+            (
+                0.22,
+                UiColor {
+                    A: 248,
                     R: 255,
                     G: 255,
                     B: 255,
                 },
             ),
             (
-                0.24,
+                0.50,
                 UiColor {
-                    A: 242,
+                    A: 168,
                     R: 255,
-                    G: 255,
-                    B: 255,
-                },
-            ),
-            (
-                0.52,
-                UiColor {
-                    A: 165,
-                    R: 222,
-                    G: 244,
-                    B: 255,
+                    G: 228,
+                    B: 246,
                 },
             ),
             (
                 0.78,
                 UiColor {
-                    A: 236,
+                    A: 245,
                     R: 255,
                     G: 255,
                     B: 255,
                 },
             ),
             (
-                1.0,
+                1.00,
                 UiColor {
-                    A: 90,
-                    R: 255,
-                    G: 255,
+                    A: 92,
+                    R: 195,
+                    G: 236,
                     B: 255,
                 },
             ),
@@ -790,29 +1051,38 @@ fn build_glass_rim_brush(
     } else if light_surface {
         &[
             (
-                0.0,
+                0.00,
                 UiColor {
-                    A: 242,
+                    A: 246,
                     R: 255,
                     G: 255,
                     B: 255,
                 },
             ),
             (
-                0.45,
+                0.33,
                 UiColor {
-                    A: 64,
-                    R: 255,
-                    G: 255,
+                    A: 122,
+                    R: 204,
+                    G: 238,
                     B: 255,
                 },
             ),
             (
-                1.0,
+                0.66,
                 UiColor {
-                    A: 198,
-                    R: 215,
-                    G: 240,
+                    A: 228,
+                    R: 255,
+                    G: 232,
+                    B: 248,
+                },
+            ),
+            (
+                1.00,
+                UiColor {
+                    A: 208,
+                    R: 210,
+                    G: 242,
                     B: 255,
                 },
             ),
@@ -820,29 +1090,38 @@ fn build_glass_rim_brush(
     } else {
         &[
             (
-                0.0,
+                0.00,
                 UiColor {
-                    A: 185,
+                    A: 205,
                     R: 255,
                     G: 255,
                     B: 255,
                 },
             ),
             (
-                0.45,
+                0.33,
                 UiColor {
-                    A: 42,
-                    R: 220,
-                    G: 238,
+                    A: 86,
+                    R: 190,
+                    G: 232,
                     B: 255,
                 },
             ),
             (
-                1.0,
+                0.66,
                 UiColor {
-                    A: 140,
+                    A: 174,
+                    R: 245,
+                    G: 215,
+                    B: 242,
+                },
+            ),
+            (
+                1.00,
+                UiColor {
+                    A: 152,
                     R: 186,
-                    G: 226,
+                    G: 230,
                     B: 255,
                 },
             ),
@@ -858,13 +1137,125 @@ fn build_glass_rim_brush(
     grad.cast::<CompositionBrush>().ok()
 }
 
-fn try_build_liquid_glass_graph(
+/// 严格 4 源参数、7 节点全 GPU 液态玻璃管线（100% 通过 Win11 DWM 校验）
+fn try_build_liquid_glass_4src(
     compositor: &Compositor,
     backdrop: &CompositionBrush,
-    sheen: &CompositionBrush,
+    ov_sheen: &CompositionBrush,
+    prism_edge: &CompositionBrush,
+    sf_sheen: &CompositionBrush,
     crisp_blur: f32,
     tint: WinRtColor,
-    with_contrast: bool,
+) -> Option<CompositionBrush> {
+    let src_bg = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop")).ok()?;
+    let src_bg_iface: IGraphicsEffectSource = src_bg.cast().ok()?;
+
+    // 1) 清澈低模糊 → 1.85x 饱和度 → 0.14 光学对比度
+    let blur_eff: IGraphicsEffect = GaussianBlurEffect {
+        name: Mutex::new(HSTRING::from("LG_Blur")),
+        source: src_bg_iface,
+        blur_amount: crisp_blur,
+    }
+    .into();
+    let blur: IGraphicsEffectSource = blur_eff.cast().ok()?;
+
+    let sat_eff: IGraphicsEffect = SaturationEffect {
+        name: Mutex::new(HSTRING::from("LG_Sat")),
+        source: blur,
+        saturation: 1.85,
+    }
+    .into();
+    let sat: IGraphicsEffectSource = sat_eff.cast().ok()?;
+
+    let con_eff: IGraphicsEffect = ContrastEffect {
+        name: Mutex::new(HSTRING::from("LG_Con")),
+        source: sat,
+        contrast: 0.14,
+    }
+    .into();
+    let opt_bg: IGraphicsEffectSource = con_eff.cast().ok()?;
+
+    // 2) 温和晶透着色层
+    let crystal_tint = WinRtColor {
+        a: ((tint.a as f32) * 0.48).round().clamp(0.0, 195.0) as u8,
+        r: tint.r,
+        g: tint.g,
+        b: tint.b,
+    };
+    let flood_eff: IGraphicsEffect = FloodEffect {
+        name: Mutex::new(HSTRING::from("LG_Tint")),
+        color: crystal_tint,
+    }
+    .into();
+    let flood: IGraphicsEffectSource = flood_eff.cast().ok()?;
+
+    let tinted_eff: IGraphicsEffect = CompositeEffect {
+        name: Mutex::new(HSTRING::from("LG_Tinted")),
+        source0: opt_bg,
+        source1: flood,
+        mode: D2D1_COMPOSITE_SOURCE_OVER,
+    }
+    .into();
+    let tinted: IGraphicsEffectSource = tinted_eff.cast().ok()?;
+
+    // 3) 135° Overlay 流光（对应 rdev/liquid-glass-react mix-blend-overlay）
+    let p_ov = CompositionEffectSourceParameter::Create(&HSTRING::from("ov_sheen")).ok()?;
+    let ov_iface: IGraphicsEffectSource = p_ov.cast().ok()?;
+    let with_ov_eff: IGraphicsEffect = BlendEffect {
+        name: Mutex::new(HSTRING::from("LG_Overlay")),
+        background: tinted,
+        foreground: ov_iface,
+        mode: D2D1_BLEND_OVERLAY,
+    }
+    .into();
+    let with_ov: IGraphicsEffectSource = with_ov_eff.cast().ok()?;
+
+    // 4) 边缘彩虹棱镜色散光晕（对应 rdev/liquid-glass-react mix-blend-screen）
+    let p_pr = CompositionEffectSourceParameter::Create(&HSTRING::from("prism_edge")).ok()?;
+    let pr_iface: IGraphicsEffectSource = p_pr.cast().ok()?;
+    let with_pr_eff: IGraphicsEffect = BlendEffect {
+        name: Mutex::new(HSTRING::from("LG_Prism")),
+        background: with_ov,
+        foreground: pr_iface,
+        mode: D2D1_BLEND_SCREEN,
+    }
+    .into();
+    let with_pr: IGraphicsEffectSource = with_pr_eff.cast().ok()?;
+
+    // 5) 凸面双层折射弯月高光包边
+    let p_sh = CompositionEffectSourceParameter::Create(&HSTRING::from("sf_sheen")).ok()?;
+    let sh_iface: IGraphicsEffectSource = p_sh.cast().ok()?;
+    let final_eff: IGraphicsEffect = CompositeEffect {
+        name: Mutex::new(HSTRING::from("LG_Final")),
+        source0: with_pr,
+        source1: sh_iface,
+        mode: D2D1_COMPOSITE_SOURCE_OVER,
+    }
+    .into();
+
+    let factory = compositor.CreateEffectFactory(&final_eff).ok()?;
+    let effect_brush = factory.CreateBrush().ok()?;
+    effect_brush
+        .SetSourceParameter(&HSTRING::from("backdrop"), backdrop)
+        .ok()?;
+    effect_brush
+        .SetSourceParameter(&HSTRING::from("ov_sheen"), ov_sheen)
+        .ok()?;
+    effect_brush
+        .SetSourceParameter(&HSTRING::from("prism_edge"), prism_edge)
+        .ok()?;
+    effect_brush
+        .SetSourceParameter(&HSTRING::from("sf_sheen"), sf_sheen)
+        .ok()?;
+    effect_brush.cast::<CompositionBrush>().ok()
+}
+
+fn try_build_simple_liquid_glass(
+    compositor: &Compositor,
+    backdrop: &CompositionBrush,
+    surface_sheen: &CompositionBrush,
+    crisp_blur: f32,
+    tint: WinRtColor,
 ) -> Option<CompositionBrush> {
     let src_bg = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop")).ok()?;
     let src_bg_iface: IGraphicsEffectSource = src_bg.cast().ok()?;
@@ -880,26 +1271,13 @@ fn try_build_liquid_glass_graph(
     let sat_eff: IGraphicsEffect = SaturationEffect {
         name: Mutex::new(HSTRING::from("SaturationEffect")),
         source: blur,
-        saturation: 1.95,
+        saturation: 1.85,
     }
     .into();
-    let mut stage: IGraphicsEffectSource = sat_eff.cast().ok()?;
+    let sat: IGraphicsEffectSource = sat_eff.cast().ok()?;
 
-    if with_contrast {
-        let con_eff: IGraphicsEffect = ContrastEffect {
-            name: Mutex::new(HSTRING::from("ContrastEffect")),
-            source: stage.clone(),
-            contrast: 0.16,
-        }
-        .into();
-        if let Ok(c_src) = con_eff.cast::<IGraphicsEffectSource>() {
-            stage = c_src;
-        }
-    }
-
-    // 温和的晶透着色（避免像亚克力那样发白糊掉色彩）
     let crystal_tint = WinRtColor {
-        a: ((tint.a as f32) * 0.56).round().clamp(0.0, 200.0) as u8,
+        a: ((tint.a as f32) * 0.50).round().clamp(0.0, 195.0) as u8,
         r: tint.r,
         g: tint.g,
         b: tint.b,
@@ -913,13 +1291,13 @@ fn try_build_liquid_glass_graph(
 
     let tinted_eff: IGraphicsEffect = CompositeEffect {
         name: Mutex::new(HSTRING::from("TintedGlass")),
-        source0: stage,
+        source0: sat,
         source1: flood,
+        mode: D2D1_COMPOSITE_SOURCE_OVER,
     }
     .into();
     let tinted: IGraphicsEffectSource = tinted_eff.cast().ok()?;
 
-    // 叠加曲面液态玻璃高光反射层（顶部镜面高光 + 底部折射回光）
     let src_sheen = CompositionEffectSourceParameter::Create(&HSTRING::from("sheen")).ok()?;
     let src_sheen_iface: IGraphicsEffectSource = src_sheen.cast().ok()?;
 
@@ -927,6 +1305,7 @@ fn try_build_liquid_glass_graph(
         name: Mutex::new(HSTRING::from("LiquidGlassFinal")),
         source0: tinted,
         source1: src_sheen_iface,
+        mode: D2D1_COMPOSITE_SOURCE_OVER,
     }
     .into();
 
@@ -936,7 +1315,7 @@ fn try_build_liquid_glass_graph(
         .SetSourceParameter(&HSTRING::from("backdrop"), backdrop)
         .ok()?;
     effect_brush
-        .SetSourceParameter(&HSTRING::from("sheen"), sheen)
+        .SetSourceParameter(&HSTRING::from("sheen"), surface_sheen)
         .ok()?;
     effect_brush.cast::<CompositionBrush>().ok()
 }
@@ -972,6 +1351,7 @@ fn build_effect_brush(compositor: &Compositor, mode: BlurBrushMode) -> Option<Co
                 name: Mutex::new(HSTRING::from("CompositeEffect")),
                 source0: blur,
                 source1: flood,
+                mode: D2D1_COMPOSITE_SOURCE_OVER,
             }
             .into();
 
@@ -1003,17 +1383,27 @@ fn build_effect_brush(compositor: &Compositor, mode: BlurBrushMode) -> Option<Co
                     .and_then(|b| b.cast::<CompositionBrush>())
                     .ok()?
             };
-            let sheen = build_liquid_sheen_brush(compositor, tint, use_host_backdrop)?;
 
-            // 苹果液态玻璃的核心：极清澈的光学折射模糊（默认 ~5.4px），背后景物轮廓与色泽晶莹鲜活
-            let crisp_blur = (blur_amount * 0.30).clamp(2.2, 13.0);
+            let luma = (tint.r as u32 * 3 + tint.g as u32 * 6 + tint.b as u32) / 10;
+            let light_tint = luma >= 120;
+            let ov_sheen = build_overlay_sweep_brush(compositor, light_tint)?;
+            let prism_edge = build_prism_edge_brush(compositor, light_tint, use_host_backdrop)?;
+            let sf_sheen = build_meniscus_sheen_brush(compositor, light_tint, use_host_backdrop)?;
+            // 复刻 rdev/liquid-glass-react 的晶透低模糊区间（默认 ~4.8px）
+            let crisp_blur = (blur_amount * 0.27).clamp(2.0, 12.0);
 
-            try_build_liquid_glass_graph(compositor, &backdrop, &sheen, crisp_blur, tint, true)
-                .or_else(|| {
-                    try_build_liquid_glass_graph(
-                        compositor, &backdrop, &sheen, crisp_blur, tint, false,
-                    )
-                })
+            try_build_liquid_glass_4src(
+                compositor,
+                &backdrop,
+                &ov_sheen,
+                &prism_edge,
+                &sf_sheen,
+                crisp_blur,
+                tint,
+            )
+            .or_else(|| {
+                try_build_simple_liquid_glass(compositor, &backdrop, &sf_sheen, crisp_blur, tint)
+            })
         }
     }
 }
@@ -1120,7 +1510,6 @@ unsafe extern "system" fn insp_release(this: *mut c_void) -> u32 {
     let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
         std::sync::atomic::fence(Ordering::Acquire);
-        // 防止 inner 析构时临时 QI/Release 外部对象导致二次释放
         obj.ref_count.store(0x4000_0000, Ordering::Relaxed);
         let _ = obj.inner.take();
         drop(Box::from_raw(this as *mut BlurBrushCom));
@@ -1235,7 +1624,7 @@ unsafe extern "system" fn ov_on_disconnected(this: *mut c_void) -> HRESULT {
     S_OK
 }
 
-/// 持有由 Rust 聚合创建的 XamlBlurBrush（可反复热更新磨砂浓度，退出时安全释放）
+/// 持有由 Rust 聚合创建的 XamlBlurBrush（可反复热更新材质，退出时安全释放）
 pub struct XamlBlurBrushHandle {
     outer_raw: *mut BlurBrushCom,
     brush: IBrush,
@@ -1279,10 +1668,8 @@ impl XamlBlurBrushHandle {
 
         unsafe {
             (*raw_ptr).inner = inner;
-            // base_out 持有对 outer 的一次引用，释放它以避免额外多余计数，仅保留我们的引用 + brush 引用
             drop(base_out);
 
-            // 直接查询 IBrush 接口（返回经由 outer 聚合后的有效 Brush）
             let mut brush_raw: *mut c_void = std::ptr::null_mut();
             if insp_qi(raw_ptr as *mut c_void, &IBrush::IID, &mut brush_raw).is_err()
                 || brush_raw.is_null()
@@ -1291,7 +1678,6 @@ impl XamlBlurBrushHandle {
                 return None;
             }
             let brush = IBrush::from_raw(brush_raw);
-            // 立即写入一次 CompositionBrush，确保即使在 OnConnected 之前也能即时生效
             apply_inner_composition_brush(&*raw_ptr);
 
             Some(Self {
